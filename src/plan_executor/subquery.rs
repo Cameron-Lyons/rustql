@@ -594,8 +594,7 @@ pub(super) fn outer_value_binding(
     }
 
     // The temp-table rewrite never substitutes outer references inside join
-    // ON or DISTINCT ON clauses; keep those subqueries on the fallback path
-    // so their resolution behavior is unchanged.
+    // ON or DISTINCT ON clauses; keep those subqueries on the fallback path.
     let mut strictly_local: Vec<&Expression> = Vec::new();
     strictly_local.extend(subquery.joins.iter().filter_map(|join| join.on.as_ref()));
     if let Some(distinct_on) = subquery.distinct_on.as_ref() {

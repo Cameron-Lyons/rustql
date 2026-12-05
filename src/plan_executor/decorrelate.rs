@@ -687,8 +687,6 @@ pub(super) fn prepare_lateral_top_rows(
     {
         return None;
     }
-    // Aggregates or window functions in the select list evaluate over a
-    // different row set once the correlation conjunct is removed.
     if !subquery.columns.iter().all(|column| match column {
         Column::Named { .. } => true,
         Column::Expression { expr, .. } => !expression_contains_aggregate_or_window(expr),
