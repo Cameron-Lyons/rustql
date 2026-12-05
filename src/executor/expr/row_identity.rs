@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::compare::{compare_values, compare_values_for_sort};
 
-/// Canonical form of a row cell under SQL identity: equal cells always map
-/// to equal canonical forms is NOT guaranteed (epsilon-close numerics and
-/// NaN payloads differ), but equal canonical forms always mean identity-equal
+/// Canonical form of a row cell under SQL identity. Identity-equal cells do
+/// NOT always map to equal canonical forms, because epsilon-close numerics and
+/// NaN payloads differ. Equal canonical forms always mean identity-equal
 /// cells, so exact index hits are sound.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum IdentityCell {
@@ -78,8 +78,8 @@ pub(crate) enum IdentityProbe {
 /// Index over rows compared with `rows_equal_for_sql_identity`. Exact
 /// canonical matches resolve through a hash map; rows without any
 /// epsilon-close numeric candidate are proven new through per-column value
-/// trees, so the linear identity scan runs only for genuinely ambiguous
-/// (epsilon-close) keys.
+/// trees, so the linear identity scan runs only for ambiguous, epsilon-close
+/// keys.
 pub(crate) struct RowIdentityIndex {
     exact: HashMap<Vec<IdentityCell>, usize>,
     numeric_columns: HashMap<usize, BTreeSet<OrderedF64>>,

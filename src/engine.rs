@@ -148,8 +148,8 @@ fn storage_path_from_env(default_path: &str) -> Result<PathBuf, RustqlError> {
 
 /// An open RustQL connection.
 ///
-/// `Engine` is the transaction boundary: database state, transaction state, and
-/// optional storage are owned by the engine's execution context. Sessions
+/// `Engine` is the transaction boundary. The engine's execution context owns
+/// the database state, transaction state, and optional storage. Sessions
 /// created from the same engine share that state. Open a separate `Engine` when
 /// you need an independent transaction context.
 pub struct Engine {

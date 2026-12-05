@@ -277,7 +277,7 @@ impl<'a> PlanExecutor<'a> {
         condition: &Expression,
     ) -> Result<ExecutionResult, RustqlError> {
         // The preserved side probes so its unmatched rows are emitted inline;
-        // FULL joins additionally track matched build rows for a final pass.
+        // FULL joins also track matched build rows for a final pass.
         let left_is_build = match join_type {
             JoinType::Left => false,
             JoinType::Right => true,
@@ -695,8 +695,8 @@ fn resolved_column_comparisons(
     Some(comparisons)
 }
 
-/// Mirrors the evaluator's AND semantics: every conjunct is evaluated (so
-/// comparison errors surface regardless of other conjuncts) and the pair
+/// Mirrors the evaluator's AND semantics. Every conjunct is evaluated, so
+/// comparison errors are returned regardless of other conjuncts. The pair
 /// matches only when all conjuncts hold.
 fn comparisons_match(
     comparisons: &[ResolvedColumnComparison],
