@@ -1,6 +1,6 @@
 //! Stable public API for embedding RustQL.
 //!
-//! The default public surface is the engine, session, query result/value types,
+//! The default public API is the engine, session, query result and value types,
 //! and errors. Parser, AST, catalog, lexer, and planner internals are available
 //! only with the `testing-api` feature.
 

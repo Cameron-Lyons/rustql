@@ -75,8 +75,8 @@ impl<'cond> PreparedRowFilter<'cond> {
         if self.conjuncts.is_empty() {
             return executor.evaluate_expression(self.condition, columns, row);
         }
-        // Mirror the evaluator's eager AND: every part is evaluated so
-        // errors surface regardless of other conjuncts.
+        // Mirror the evaluator's eager AND. Every part is evaluated, so
+        // errors are returned regardless of other conjuncts.
         let mut include = true;
         for conjunct in &self.conjuncts {
             include &= conjunct.matches(row)?;
@@ -341,7 +341,7 @@ pub(super) fn prepare_scalar_subquery(
                 .next()
                 .and_then(|row| row.into_iter().next())
                 .map(PreparedScalarSubquery::Constant),
-            // More than one row is a per-row error; surface it there.
+            // More than one row is an error that the per-row path reports.
             _ => None,
         };
     }
@@ -489,8 +489,8 @@ struct JoinKeyTable<V> {
     representative: Option<Value>,
 }
 
-/// Marker error for keys spanning incompatible type classes; comparing such
-/// a column per row surfaces evaluator errors that depend on scan order, so
+/// Marker error for keys spanning incompatible type classes. Comparing such
+/// a column per row raises evaluator errors that depend on scan order, so
 /// those subqueries stay on the per-row path.
 struct KeyClassMismatch;
 
@@ -615,7 +615,7 @@ impl<V> JoinKeyTable<V> {
 
 /// The evaluator compares all numerics through f64 and errors on any other
 /// cross-type comparison, so numerics form one class and every other type
-/// stands alone.
+/// is its own class.
 fn same_comparison_class(left: &Value, right: &Value) -> bool {
     fn class(value: &Value) -> u8 {
         match value {
