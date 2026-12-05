@@ -1,4 +1,4 @@
-# RustQL v1 Type Semantics Contract
+# RustQL v1 type semantics contract
 
 This contract defines the v1 behavior for casts, comparisons, ordering, temporal
 values, and floating-point edge cases. It applies to the public engine/session
@@ -45,8 +45,9 @@ API, planner-backed execution, and typed table writes.
 
 - `INTEGER` and `FLOAT` are numeric-compatible and compare in the floating-point
   domain.
-- Numeric equality uses RustQL's existing epsilon check for finite values, so
-  small binary floating-point representation differences compare equal.
+- Two finite numeric values are equal when their absolute difference is less
+  than `f64::EPSILON`, so small binary floating-point representation
+  differences compare equal.
 - Text compares lexicographically.
 - Booleans support equality and inequality only.
 - `DATE`, `TIME`, and `DATETIME` compare within their own type. Because values
@@ -54,7 +55,7 @@ API, planner-backed execution, and typed table writes.
 - Mixed nonnumeric comparisons are type errors. RustQL does not implicitly parse
   text as numbers, booleans, or temporal values in comparison predicates.
 
-## Sort Order
+## Sort order
 
 `ORDER BY` uses a total value order so dynamic expressions are deterministic:
 
@@ -70,14 +71,14 @@ Ascending sort uses this order directly; descending sort reverses it. Values
 that compare equal, such as `1` and `1.0`, have no guaranteed relative order
 unless the query supplies an additional sort key.
 
-## Temporal Normalization
+## Temporal normalization
 
 Typed temporal writes and casts validate and store only canonical values. Date
 values have no timezone. Time values have second precision. Datetime values use
 a single space between date and time. Invalid calendar dates, non-canonical
 times, and date-only text casts to `DATETIME` are rejected.
 
-## Float Edge Cases
+## Float edge cases
 
 - Public casts, typed writes, and float literals accept only finite floats.
 - Text casts of `NaN`, `inf`, `+inf`, `-inf`, and infinity spellings are errors.
