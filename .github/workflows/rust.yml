@@ -11,7 +11,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTQL_MSRV: "1.88.0"
+  # Deny rustc warnings on build/test as well as clippy (formerly only in the
+  # duplicate rust-ci.yml workflow).
+  RUSTFLAGS: -D warnings
 
 jobs:
   checks:
@@ -19,8 +21,19 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+    - name: Resolve MSRV from Cargo.toml
+      run: |
+        msrv="$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -n1)"
+        if [ -z "$msrv" ]; then
+          echo "::error::Cargo.toml is missing package.rust-version. Set it (for example \"1.88\") so CI installs one MSRV toolchain; do not reintroduce a separate RUSTQL_MSRV pin."
+          exit 1
+        fi
+        echo "RUSTQL_MSRV=$msrv" >> "$GITHUB_ENV"
+        echo "Using MSRV $msrv from Cargo.toml package.rust-version"
     - name: Install stable toolchain with rustfmt and clippy
-      run: rustup component add rustfmt clippy
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+        rustup default stable
     - name: Install MSRV toolchain
       run: rustup toolchain install "${RUSTQL_MSRV}" --profile minimal
     - name: MSRV check
