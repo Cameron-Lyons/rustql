@@ -775,6 +775,11 @@ impl<'de> Visitor<'de> for StoredFloatVisitor {
 }
 
 impl Value {
+    /// Integer and float values participate in numeric index/selectivity paths.
+    pub(crate) fn is_numeric(&self) -> bool {
+        matches!(self, Value::Integer(_) | Value::Float(_))
+    }
+
     fn sort_rank(&self) -> u8 {
         match self {
             Value::Null => 0,
@@ -851,5 +856,19 @@ fn compare_floats(left: f64, right: f64) -> Ordering {
         (false, true) => Ordering::Less,
         _ if left < right => Ordering::Less,
         _ => Ordering::Greater,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Value;
+
+    #[test]
+    fn is_numeric_matches_integer_and_float_only() {
+        assert!(Value::Integer(1).is_numeric());
+        assert!(Value::Float(1.5).is_numeric());
+        assert!(!Value::Text("1".into()).is_numeric());
+        assert!(!Value::Boolean(true).is_numeric());
+        assert!(!Value::Null.is_numeric());
     }
 }

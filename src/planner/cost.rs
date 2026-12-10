@@ -210,7 +210,7 @@ impl<'a> QueryPlanner<'a> {
 }
 
 fn estimate_index_entry_rows(index: &Index, value: &Value) -> usize {
-    if is_numeric_value(value) {
+    if value.is_numeric() {
         index
             .entries
             .iter()
@@ -223,7 +223,7 @@ fn estimate_index_entry_rows(index: &Index, value: &Value) -> usize {
 }
 
 fn estimate_composite_index_entry_rows(index: &CompositeIndex, values: &[Value]) -> usize {
-    if values.iter().any(is_numeric_value) {
+    if values.iter().any(Value::is_numeric) {
         index
             .entries
             .iter()
@@ -251,8 +251,4 @@ fn composite_key_matches_prefix_for_selectivity(key: &[Value], prefix: &[Value])
 
 fn values_equal_for_index_selectivity(left: &Value, right: &Value) -> bool {
     compare_values(left, &BinaryOperator::Equal, right).unwrap_or(false)
-}
-
-fn is_numeric_value(value: &Value) -> bool {
-    matches!(value, Value::Integer(_) | Value::Float(_))
 }
