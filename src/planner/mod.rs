@@ -48,7 +48,6 @@ mod set_ops;
 mod stats;
 
 pub use plan_node::PlanNode;
-#[allow(unused_imports)]
 pub use stats::TableStats;
 
 pub struct QueryPlanner<'a> {
