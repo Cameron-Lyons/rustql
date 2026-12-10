@@ -13,7 +13,6 @@ mod select_clauses;
 mod statements;
 mod tokens;
 
-#[allow(unused_imports)]
 pub use api::{parse, parse_script, parse_script_spanned, parse_spanned};
 use tokens::{token_to_sql, token_to_string};
 
