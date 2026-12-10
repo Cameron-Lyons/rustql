@@ -1340,7 +1340,7 @@ pub fn get_indexed_rows(
                     .ok_or_else(|| RustqlError::IndexNotFound {
                         name: usage.index_name().to_string(),
                     })?;
-            if is_numeric_value(value) {
+            if value.is_numeric() {
                 let op = if *inclusive {
                     BinaryOperator::GreaterThanOrEqual
                 } else {
@@ -1373,7 +1373,7 @@ pub fn get_indexed_rows(
                     .ok_or_else(|| RustqlError::IndexNotFound {
                         name: usage.index_name().to_string(),
                     })?;
-            if is_numeric_value(value) {
+            if value.is_numeric() {
                 let op = if *inclusive {
                     BinaryOperator::LessThanOrEqual
                 } else {
@@ -1400,7 +1400,7 @@ pub fn get_indexed_rows(
                     .ok_or_else(|| RustqlError::IndexNotFound {
                         name: usage.index_name().to_string(),
                     })?;
-            if is_numeric_value(lower) || is_numeric_value(upper) {
+            if lower.is_numeric() || upper.is_numeric() {
                 for (key, rows) in &index.entries {
                     if compare_index_values(key, &BinaryOperator::GreaterThanOrEqual, lower)
                         && compare_index_values(key, &BinaryOperator::LessThanOrEqual, upper)
@@ -1421,7 +1421,7 @@ pub fn get_indexed_rows(
                 }
             })?;
 
-            if values.iter().any(is_numeric_value) {
+            if values.iter().any(Value::is_numeric) {
                 for (key, rows) in &index.entries {
                     if composite_key_matches_prefix(key, values) {
                         row_ids.extend(rows.iter().copied());
@@ -1448,7 +1448,7 @@ pub fn get_indexed_rows(
 }
 
 fn extend_matching_index_entries(index: &Index, value: &Value, row_ids: &mut HashSet<RowId>) {
-    if is_numeric_value(value) {
+    if value.is_numeric() {
         for (key, rows) in &index.entries {
             if values_equal_for_index_lookup(key, value) {
                 row_ids.extend(rows.iter().copied());
@@ -1473,10 +1473,6 @@ fn values_equal_for_index_lookup(left: &Value, right: &Value) -> bool {
 
 fn compare_index_values(left: &Value, op: &BinaryOperator, right: &Value) -> bool {
     super::expr::compare_values(left, op, right).unwrap_or(false)
-}
-
-fn is_numeric_value(value: &Value) -> bool {
-    matches!(value, Value::Integer(_) | Value::Float(_))
 }
 
 pub fn execute_truncate_table(
