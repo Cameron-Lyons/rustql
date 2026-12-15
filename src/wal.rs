@@ -43,7 +43,6 @@ pub enum WalEntry {
     },
     AlterAddColumn {
         table: String,
-        column_name: String,
     },
     AlterDropColumn {
         table: String,
@@ -75,7 +74,6 @@ pub enum WalEntry {
     },
     AlterAddConstraint {
         table: String,
-        constraint: TableConstraint,
     },
     AlterDropConstraint {
         table: String,
@@ -166,150 +164,7 @@ impl WalLog {
 
     pub fn rollback(self, db: &mut Database) -> Result<(), RustqlError> {
         for entry in self.entries.into_iter().rev() {
-            match entry {
-                WalEntry::InsertRow { table, row_id } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        let _ = t.remove_row_by_id(row_id);
-                    }
-                }
-                WalEntry::UpdateRow {
-                    table,
-                    row_id,
-                    old_row,
-                } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        let _ = t.set_row_by_id(row_id, old_row);
-                    }
-                }
-                WalEntry::DeleteRow {
-                    table,
-                    row_id,
-                    position,
-                    old_row,
-                } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        t.insert_row_at(position, row_id, old_row);
-                    }
-                }
-                WalEntry::CreateTable { name } => {
-                    db.tables.remove(&name);
-                }
-                WalEntry::DropTable {
-                    name,
-                    columns,
-                    rows,
-                    row_ids,
-                    next_row_id,
-                    constraints,
-                    indexes,
-                    composite_indexes,
-                } => {
-                    db.tables.insert(
-                        name,
-                        Table::with_rows_and_ids(columns, rows, row_ids, next_row_id, constraints),
-                    );
-                    for index in indexes {
-                        db.indexes.insert(index.name.clone(), index);
-                    }
-                    for index in composite_indexes {
-                        db.composite_indexes.insert(index.name.clone(), index);
-                    }
-                }
-                WalEntry::CreateIndex { name } => {
-                    db.indexes.remove(&name);
-                    db.composite_indexes.remove(&name);
-                }
-                WalEntry::DropIndex {
-                    name,
-                    index,
-                    composite_index,
-                } => {
-                    if let Some(index) = index {
-                        db.indexes.insert(name.clone(), index);
-                    }
-                    if let Some(index) = *composite_index {
-                        db.composite_indexes.insert(name, index);
-                    }
-                }
-                WalEntry::AlterAddColumn {
-                    table,
-                    column_name: _,
-                } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        t.columns.pop();
-                        for row in &mut t.rows {
-                            row.pop();
-                        }
-                    }
-                }
-                WalEntry::AlterDropColumn {
-                    table,
-                    col_index,
-                    column,
-                    values,
-                } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        t.columns.insert(col_index, column);
-                        for (row, val) in t.rows.iter_mut().zip(values) {
-                            row.insert(col_index, val);
-                        }
-                    }
-                }
-                WalEntry::AlterRenameColumn {
-                    table,
-                    old_name,
-                    new_name,
-                } => {
-                    crate::executor::ddl::rename_column_schema_references(
-                        db, &table, &new_name, &old_name,
-                    );
-                }
-                WalEntry::TruncateTable {
-                    name,
-                    old_rows,
-                    old_row_ids,
-                    old_next_row_id,
-                } => {
-                    if let Some(t) = db.tables.get_mut(&name) {
-                        t.rows = old_rows;
-                        t.row_ids = old_row_ids;
-                        t.next_row_id = old_next_row_id;
-                    }
-                }
-                WalEntry::CreateView { name } => {
-                    db.views.remove(&name);
-                }
-                WalEntry::DropView { name, view } => {
-                    db.views.insert(name, view);
-                }
-                WalEntry::AlterRenameTable { old_name, new_name } => {
-                    if let Some(table_data) = db.tables.remove(&new_name) {
-                        db.tables.insert(old_name.clone(), table_data);
-                    }
-                    for index in db.indexes.values_mut() {
-                        if index.table == new_name {
-                            index.table = old_name.clone();
-                        }
-                    }
-                    for ci in db.composite_indexes.values_mut() {
-                        if ci.table == new_name {
-                            ci.table = old_name.clone();
-                        }
-                    }
-                }
-                WalEntry::AlterAddConstraint { table, .. } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        t.constraints.pop();
-                    }
-                }
-                WalEntry::AlterDropConstraint {
-                    table, constraint, ..
-                } => {
-                    if let Some(t) = db.tables.get_mut(&table) {
-                        t.constraints.push(constraint);
-                    }
-                }
-            }
+            rollback_single_entry(entry, db);
         }
 
         rebuild_all_indexes(db)?;
@@ -452,10 +307,7 @@ fn rollback_single_entry(entry: WalEntry, db: &mut Database) {
                 db.composite_indexes.insert(name, index);
             }
         }
-        WalEntry::AlterAddColumn {
-            table,
-            column_name: _,
-        } => {
+        WalEntry::AlterAddColumn { table } => {
             if let Some(t) = db.tables.get_mut(&table) {
                 t.columns.pop();
                 for row in &mut t.rows {
@@ -516,7 +368,7 @@ fn rollback_single_entry(entry: WalEntry, db: &mut Database) {
                 }
             }
         }
-        WalEntry::AlterAddConstraint { table, .. } => {
+        WalEntry::AlterAddConstraint { table } => {
             if let Some(t) = db.tables.get_mut(&table) {
                 t.constraints.pop();
             }
@@ -701,35 +553,24 @@ impl WalState {
         Ok(())
     }
 
-    pub fn savepoint(&mut self, name: &str) -> Result<(), RustqlError> {
+    fn active_transaction_log_mut(&mut self) -> Result<&mut WalLog, RustqlError> {
         if !self.explicit_transaction {
             return Err(RustqlError::TransactionError(
                 "No transaction in progress".to_string(),
             ));
         }
-        match self.current.as_mut() {
-            Some(log) => {
-                log.savepoint(name);
-                Ok(())
-            }
-            None => Err(RustqlError::TransactionError(
-                "No transaction in progress".to_string(),
-            )),
-        }
+        self.current
+            .as_mut()
+            .ok_or_else(|| RustqlError::TransactionError("No transaction in progress".to_string()))
+    }
+
+    pub fn savepoint(&mut self, name: &str) -> Result<(), RustqlError> {
+        self.active_transaction_log_mut()?.savepoint(name);
+        Ok(())
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), RustqlError> {
-        if !self.explicit_transaction {
-            return Err(RustqlError::TransactionError(
-                "No transaction in progress".to_string(),
-            ));
-        }
-        match self.current.as_mut() {
-            Some(log) => log.release_savepoint(name),
-            None => Err(RustqlError::TransactionError(
-                "No transaction in progress".to_string(),
-            )),
-        }
+        self.active_transaction_log_mut()?.release_savepoint(name)
     }
 
     pub fn rollback_to_savepoint(
@@ -737,16 +578,7 @@ impl WalState {
         name: &str,
         db: &mut Database,
     ) -> Result<(), RustqlError> {
-        if !self.explicit_transaction {
-            return Err(RustqlError::TransactionError(
-                "No transaction in progress".to_string(),
-            ));
-        }
-        match self.current.as_mut() {
-            Some(log) => log.rollback_to_savepoint(name, db),
-            None => Err(RustqlError::TransactionError(
-                "No transaction in progress".to_string(),
-            )),
-        }
+        self.active_transaction_log_mut()?
+            .rollback_to_savepoint(name, db)
     }
 }

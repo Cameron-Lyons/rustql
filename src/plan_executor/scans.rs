@@ -1,5 +1,5 @@
 use super::*;
-use crate::database::{CompositeIndex, Index, Table, View};
+use crate::database::Table;
 
 const MAX_GENERATE_SERIES_PREALLOCATION: usize = 16_384;
 
@@ -146,43 +146,25 @@ impl<'a> PlanExecutor<'a> {
                 let empty_columns: Vec<ColumnDefinition> = Vec::new();
                 let empty_row: Vec<Value> = Vec::new();
 
-                let start = match self.evaluate_value_expression(
+                let eval_int = |arg: &Expression, err: &str| match self.evaluate_value_expression(
+                    arg,
+                    &empty_columns,
+                    &empty_row,
+                )? {
+                    Value::Integer(value) => Ok(value),
+                    _ => Err(RustqlError::TypeMismatch(err.to_string())),
+                };
+
+                let start = eval_int(
                     &function.args[0],
-                    &empty_columns,
-                    &empty_row,
-                )? {
-                    Value::Integer(value) => value,
-                    _ => {
-                        return Err(RustqlError::TypeMismatch(
-                            "GENERATE_SERIES arguments must be integers".to_string(),
-                        ));
-                    }
-                };
-                let stop = match self.evaluate_value_expression(
+                    "GENERATE_SERIES arguments must be integers",
+                )?;
+                let stop = eval_int(
                     &function.args[1],
-                    &empty_columns,
-                    &empty_row,
-                )? {
-                    Value::Integer(value) => value,
-                    _ => {
-                        return Err(RustqlError::TypeMismatch(
-                            "GENERATE_SERIES arguments must be integers".to_string(),
-                        ));
-                    }
-                };
+                    "GENERATE_SERIES arguments must be integers",
+                )?;
                 let step = if function.args.len() > 2 {
-                    match self.evaluate_value_expression(
-                        &function.args[2],
-                        &empty_columns,
-                        &empty_row,
-                    )? {
-                        Value::Integer(value) => value,
-                        _ => {
-                            return Err(RustqlError::TypeMismatch(
-                                "GENERATE_SERIES step must be an integer".to_string(),
-                            ));
-                        }
-                    }
+                    eval_int(&function.args[2], "GENERATE_SERIES step must be an integer")?
                 } else if start <= stop {
                     1
                 } else {
@@ -214,38 +196,24 @@ impl<'a> PlanExecutor<'a> {
 
                 let mut rows = Vec::with_capacity(generate_series_preallocation(start, stop, step));
                 let mut current = start;
-                if step > 0 {
-                    while current <= stop {
-                        let row = vec![Value::Integer(current)];
-                        let include = if let Some(filter_expr) = filter {
-                            self.evaluate_expression(filter_expr, &columns, &row)?
-                        } else {
-                            true
-                        };
-                        if include {
-                            rows.push(row);
-                        }
-                        let Some(next) = current.checked_add(step) else {
-                            break;
-                        };
-                        current = next;
-                    }
+                while if step > 0 {
+                    current <= stop
                 } else {
-                    while current >= stop {
-                        let row = vec![Value::Integer(current)];
-                        let include = if let Some(filter_expr) = filter {
-                            self.evaluate_expression(filter_expr, &columns, &row)?
-                        } else {
-                            true
-                        };
-                        if include {
-                            rows.push(row);
-                        }
-                        let Some(next) = current.checked_add(step) else {
-                            break;
-                        };
-                        current = next;
+                    current >= stop
+                } {
+                    let row = vec![Value::Integer(current)];
+                    let include = if let Some(filter_expr) = filter {
+                        self.evaluate_expression(filter_expr, &columns, &row)?
+                    } else {
+                        true
+                    };
+                    if include {
+                        rows.push(row);
                     }
+                    let Some(next) = current.checked_add(step) else {
+                        break;
+                    };
+                    current = next;
                 }
 
                 Ok(ExecutionResult {
@@ -309,7 +277,7 @@ impl<'a> PlanExecutor<'a> {
             }
 
             let working_table = Table::new(cte_columns.clone(), working_rows, Vec::new());
-            let scoped_db = ScopedTableDatabase::new(self.db, cte.to_string(), working_table);
+            let scoped_db = ScopedDatabase::with_table(self.db, cte.to_string(), working_table);
             let recursive_result = execute_planned_select(&scoped_db, recursive_select)?;
 
             let mut new_rows = Vec::with_capacity(recursive_result.rows.len());
@@ -387,52 +355,6 @@ fn collect_index_row_ids<K: Ord>(entries: &BTreeMap<K, Vec<RowId>>) -> HashSet<R
         row_ids.extend(rows.iter().copied());
     }
     row_ids
-}
-
-struct ScopedTableDatabase<'a> {
-    base: &'a dyn DatabaseCatalog,
-    table_name: String,
-    table: Table,
-}
-
-impl<'a> ScopedTableDatabase<'a> {
-    fn new(base: &'a dyn DatabaseCatalog, table_name: String, table: Table) -> Self {
-        Self {
-            base,
-            table_name,
-            table,
-        }
-    }
-}
-
-impl DatabaseCatalog for ScopedTableDatabase<'_> {
-    fn get_table(&self, name: &str) -> Option<&Table> {
-        if name == self.table_name {
-            Some(&self.table)
-        } else {
-            self.base.get_table(name)
-        }
-    }
-
-    fn get_index(&self, name: &str) -> Option<&Index> {
-        self.base.get_index(name)
-    }
-
-    fn get_view(&self, name: &str) -> Option<&View> {
-        self.base.get_view(name)
-    }
-
-    fn get_composite_index(&self, name: &str) -> Option<&CompositeIndex> {
-        self.base.get_composite_index(name)
-    }
-
-    fn indexes_iter(&self) -> Box<dyn Iterator<Item = &Index> + '_> {
-        self.base.indexes_iter()
-    }
-
-    fn composite_indexes_iter(&self) -> Box<dyn Iterator<Item = &CompositeIndex> + '_> {
-        self.base.composite_indexes_iter()
-    }
 }
 
 #[cfg(test)]

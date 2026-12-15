@@ -43,7 +43,6 @@ pub mod parser;
 #[allow(dead_code)]
 pub(crate) mod parser;
 
-#[allow(dead_code)]
 mod plan_executor;
 
 #[cfg(feature = "testing-api")]
@@ -59,7 +58,6 @@ pub mod storage;
 #[cfg(not(feature = "testing-api"))]
 #[allow(dead_code)]
 mod storage;
-#[allow(dead_code)]
 mod wal;
 
 pub use ast::{DataType, Value};

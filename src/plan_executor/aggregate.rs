@@ -45,81 +45,6 @@ struct AggregateGroup<'a> {
     rows: Vec<&'a [Value]>,
 }
 
-struct AggregateGroupCollection<'a> {
-    non_numeric_groups: BTreeMap<Vec<Value>, Vec<&'a [Value]>>,
-    numeric_groups: Vec<AggregateGroup<'a>>,
-    numeric_index: RowIdentityIndex,
-}
-
-impl<'a> AggregateGroupCollection<'a> {
-    fn new() -> Self {
-        Self {
-            non_numeric_groups: BTreeMap::new(),
-            numeric_groups: Vec::new(),
-            numeric_index: RowIdentityIndex::new(),
-        }
-    }
-
-    fn insert(&mut self, key: Vec<Value>, row: &'a [Value]) {
-        if row_has_finite_numeric_value(&key) {
-            let scanned = match self.numeric_index.probe(&key) {
-                IdentityProbe::Hit(index) => {
-                    self.numeric_groups[index].rows.push(row);
-                    return;
-                }
-                IdentityProbe::New => None,
-                IdentityProbe::MaybeEqual => self
-                    .numeric_groups
-                    .iter()
-                    .position(|group| rows_equal_for_sql_identity(&group.key, &key)),
-            };
-            match scanned {
-                Some(index) => {
-                    self.numeric_index.record(&key, index);
-                    self.numeric_groups[index].rows.push(row);
-                }
-                None => {
-                    self.numeric_index.record(&key, self.numeric_groups.len());
-                    self.numeric_groups.push(AggregateGroup {
-                        key,
-                        rows: vec![row],
-                    });
-                }
-            }
-        } else {
-            self.non_numeric_groups.entry(key).or_default().push(row);
-        }
-    }
-
-    fn insert_empty_group(&mut self, key: Vec<Value>) {
-        if row_has_finite_numeric_value(&key) {
-            self.numeric_index.record(&key, self.numeric_groups.len());
-            self.numeric_groups.push(AggregateGroup {
-                key,
-                rows: Vec::new(),
-            });
-        } else {
-            self.non_numeric_groups.entry(key).or_default();
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.non_numeric_groups.is_empty() && self.numeric_groups.is_empty()
-    }
-
-    fn into_groups(self) -> Vec<AggregateGroup<'a>> {
-        let mut groups =
-            Vec::with_capacity(self.non_numeric_groups.len() + self.numeric_groups.len());
-        groups.extend(
-            self.non_numeric_groups
-                .into_iter()
-                .map(|(key, rows)| AggregateGroup { key, rows }),
-        );
-        groups.extend(self.numeric_groups);
-        groups
-    }
-}
-
 struct HavingContext<'a> {
     result_columns: &'a [ColumnDefinition],
     result_row: &'a [Value],
@@ -155,22 +80,7 @@ impl<'a> PlanExecutor<'a> {
         aggregates: &[AggregateFunction],
         having: Option<&Expression>,
     ) -> Result<ExecutionResult, RustqlError> {
-        let column_defs: Vec<ColumnDefinition> = input
-            .columns
-            .iter()
-            .map(|name| ColumnDefinition {
-                name: name.clone(),
-                data_type: DataType::Text,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                default_value: None,
-                foreign_key: None,
-                check: None,
-                auto_increment: false,
-                generated: None,
-            })
-            .collect();
+        let column_defs = column_definitions_from_names(&input.columns);
 
         let group_by_names: Vec<String> = group_by
             .iter()
@@ -183,26 +93,40 @@ impl<'a> PlanExecutor<'a> {
             .iter()
             .map(|agg| format!("{:?}", agg.function))
             .collect();
-
-        let result_column_defs: Vec<ColumnDefinition> = group_by_names
-            .iter()
-            .chain(aggregate_names.iter())
-            .map(|name| ColumnDefinition {
-                name: name.clone(),
-                data_type: DataType::Text,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                default_value: None,
-                foreign_key: None,
-                check: None,
-                auto_increment: false,
-                generated: None,
-            })
-            .collect();
+        let result_columns: Vec<String> =
+            group_by_names.into_iter().chain(aggregate_names).collect();
+        let result_column_defs = column_definitions_from_names(&result_columns);
 
         let mut result_rows = Vec::new();
         let aggregate_input_plan = AggregateInputPlan::new(aggregates);
+
+        let finish_group = |mut result_row: Vec<Value>,
+                            rows: &[&[Value]]|
+         -> Result<Option<Vec<Value>>, RustqlError> {
+            let aggregate_values = self.compute_group_aggregate_values(
+                aggregates,
+                &aggregate_input_plan,
+                rows,
+                &column_defs,
+            )?;
+            result_row.extend(aggregate_values.iter().cloned());
+
+            if let Some(having_expr) = having {
+                let having_context = HavingContext {
+                    result_columns: &result_column_defs,
+                    result_row: &result_row,
+                    input_columns: &column_defs,
+                    selected_aggregates: aggregates,
+                    aggregate_values: &aggregate_values,
+                    group_rows: rows,
+                };
+                if !self.evaluate_having(having_expr, &having_context)? {
+                    return Ok(None);
+                }
+            }
+
+            Ok(Some(result_row))
+        };
 
         if let Some(grouping_sets) = grouping_sets {
             for set in grouping_sets {
@@ -228,31 +152,9 @@ impl<'a> PlanExecutor<'a> {
                         }
                     }
 
-                    let aggregate_values = self.compute_group_aggregate_values(
-                        aggregates,
-                        &aggregate_input_plan,
-                        &group.rows,
-                        &column_defs,
-                    )?;
-                    result_row.extend(aggregate_values.iter().cloned());
-
-                    if let Some(having_expr) = having {
-                        let having_context = HavingContext {
-                            result_columns: &result_column_defs,
-                            result_row: &result_row,
-                            input_columns: &column_defs,
-                            selected_aggregates: aggregates,
-                            aggregate_values: &aggregate_values,
-                            group_rows: &group.rows,
-                        };
-                        let include = self.evaluate_having(having_expr, &having_context)?;
-
-                        if !include {
-                            continue;
-                        }
+                    if let Some(row) = finish_group(result_row, &group.rows)? {
+                        result_rows.push(row);
                     }
-
-                    result_rows.push(result_row);
                 }
             }
         } else {
@@ -260,39 +162,16 @@ impl<'a> PlanExecutor<'a> {
             result_rows.reserve(groups.len());
 
             for group in groups {
-                let AggregateGroup { key, rows } = group;
-                let mut result_row = Vec::with_capacity(key.len() + aggregates.len());
-                result_row.extend(key);
-                let aggregate_values = self.compute_group_aggregate_values(
-                    aggregates,
-                    &aggregate_input_plan,
-                    &rows,
-                    &column_defs,
-                )?;
-                result_row.extend(aggregate_values.iter().cloned());
-
-                if let Some(having_expr) = having {
-                    let having_context = HavingContext {
-                        result_columns: &result_column_defs,
-                        result_row: &result_row,
-                        input_columns: &column_defs,
-                        selected_aggregates: aggregates,
-                        aggregate_values: &aggregate_values,
-                        group_rows: &rows,
-                    };
-                    let include = self.evaluate_having(having_expr, &having_context)?;
-
-                    if !include {
-                        continue;
-                    }
+                let mut result_row = Vec::with_capacity(group.key.len() + aggregates.len());
+                result_row.extend(group.key);
+                if let Some(row) = finish_group(result_row, &group.rows)? {
+                    result_rows.push(row);
                 }
-
-                result_rows.push(result_row);
             }
         }
 
         Ok(ExecutionResult {
-            columns: group_by_names.into_iter().chain(aggregate_names).collect(),
+            columns: result_columns,
             rows: result_rows,
         })
     }
@@ -315,7 +194,7 @@ impl<'a> PlanExecutor<'a> {
             })
             .collect();
 
-        let mut groups = AggregateGroupCollection::new();
+        let mut groups: SqlRowMap<Vec<&'row [Value]>> = SqlRowMap::new();
         for row in &input.rows {
             let key: Vec<Value> = key_sources
                 .iter()
@@ -326,14 +205,21 @@ impl<'a> PlanExecutor<'a> {
                         .unwrap_or(Value::Null),
                 })
                 .collect();
-            groups.insert(key, row.as_slice());
+            groups
+                .entry_or_insert_with(key, Vec::new)
+                .0
+                .push(row.as_slice());
         }
 
         if groups.is_empty() && exprs.is_empty() {
-            groups.insert_empty_group(Vec::new());
+            groups.entry_or_insert_with(Vec::new(), Vec::new);
         }
 
-        groups.into_groups()
+        groups
+            .into_entries()
+            .into_iter()
+            .map(|(key, rows)| AggregateGroup { key, rows })
+            .collect()
     }
 
     fn compute_group_aggregate_values(
@@ -537,7 +423,7 @@ impl<'a> PlanExecutor<'a> {
             }
             AggregateFunctionType::GroupConcat => {
                 let sep = agg.separator.as_deref().unwrap_or(",");
-                let parts: Vec<String> = input.values.iter().map(format_value_string).collect();
+                let parts: Vec<String> = input.values.iter().map(ToString::to_string).collect();
                 if parts.is_empty() {
                     Ok(Value::Null)
                 } else {
@@ -691,88 +577,12 @@ impl<'a> PlanExecutor<'a> {
         expr: &Expression,
         context: &HavingContext<'_>,
     ) -> Result<Expression, RustqlError> {
-        match expr {
-            Expression::BinaryOp { left, op, right } => Ok(Expression::BinaryOp {
-                left: Box::new(self.materialize_having_expression(left, context)?),
-                op: op.clone(),
-                right: Box::new(self.materialize_having_expression(right, context)?),
-            }),
-            Expression::UnaryOp { op, expr } => Ok(Expression::UnaryOp {
-                op: op.clone(),
-                expr: Box::new(self.materialize_having_expression(expr, context)?),
-            }),
-            Expression::In { left, values } => Ok(Expression::In {
-                left: Box::new(self.materialize_having_expression(left, context)?),
-                values: values
-                    .iter()
-                    .map(|value| self.materialize_having_expression(value, context))
-                    .collect::<Result<Vec<_>, _>>()?,
-            }),
-            Expression::IsNull { expr, not } => Ok(Expression::IsNull {
-                expr: Box::new(self.materialize_having_expression(expr, context)?),
-                not: *not,
-            }),
-            Expression::Any { left, op, subquery } => Ok(Expression::Any {
-                left: Box::new(self.materialize_having_expression(left, context)?),
-                op: op.clone(),
-                subquery: subquery.clone(),
-            }),
-            Expression::All { left, op, subquery } => Ok(Expression::All {
-                left: Box::new(self.materialize_having_expression(left, context)?),
-                op: op.clone(),
-                subquery: subquery.clone(),
-            }),
-            Expression::Function(agg) => Ok(Expression::Value(
+        if let Expression::Function(agg) = expr {
+            return Ok(Expression::Value(
                 self.evaluate_having_aggregate(agg, context)?,
-            )),
-            Expression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => Ok(Expression::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|operand| self.materialize_having_expression(operand, context))
-                    .transpose()?
-                    .map(Box::new),
-                when_clauses: when_clauses
-                    .iter()
-                    .map(|(when_expr, then_expr)| {
-                        Ok((
-                            self.materialize_having_expression(when_expr, context)?,
-                            self.materialize_having_expression(then_expr, context)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, RustqlError>>()?,
-                else_clause: else_clause
-                    .as_ref()
-                    .map(|else_expr| self.materialize_having_expression(else_expr, context))
-                    .transpose()?
-                    .map(Box::new),
-            }),
-            Expression::ScalarFunction { name, args } => Ok(Expression::ScalarFunction {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.materialize_having_expression(arg, context))
-                    .collect::<Result<Vec<_>, RustqlError>>()?,
-            }),
-            Expression::Cast { expr, data_type } => Ok(Expression::Cast {
-                expr: Box::new(self.materialize_having_expression(expr, context)?),
-                data_type: data_type.clone(),
-            }),
-            Expression::IsDistinctFrom { left, right, not } => Ok(Expression::IsDistinctFrom {
-                left: Box::new(self.materialize_having_expression(left, context)?),
-                right: Box::new(self.materialize_having_expression(right, context)?),
-                not: *not,
-            }),
-            Expression::Column(_)
-            | Expression::Default
-            | Expression::Value(_)
-            | Expression::Subquery(_)
-            | Expression::Exists(_)
-            | Expression::WindowFunction { .. } => Ok(expr.clone()),
+            ));
         }
+        expr.try_map_subexpressions(&mut |child| self.materialize_having_expression(child, context))
     }
 
     fn evaluate_having_aggregate(
@@ -829,31 +639,6 @@ fn numeric_values(values: &[Value], error: &str) -> Result<Vec<f64>, RustqlError
         .collect()
 }
 
-#[derive(Default)]
-struct NumericSummary {
-    count: usize,
-    mean: f64,
-    m2: f64,
-}
-
-impl NumericSummary {
-    fn push(&mut self, value: f64) {
-        self.count += 1;
-        let delta = value - self.mean;
-        self.mean += delta / self.count as f64;
-        let delta2 = value - self.mean;
-        self.m2 += delta * delta2;
-    }
-
-    fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    fn variance(&self) -> f64 {
-        self.m2 / self.count as f64
-    }
-}
-
 fn numeric_summary(values: &[Value], error: &str) -> Result<NumericSummary, RustqlError> {
     let mut summary = NumericSummary::default();
     for value in values {
@@ -864,17 +649,4 @@ fn numeric_summary(values: &[Value], error: &str) -> Result<NumericSummary, Rust
         }
     }
     Ok(summary)
-}
-
-fn format_value_string(value: &Value) -> String {
-    match value {
-        Value::Integer(n) => n.to_string(),
-        Value::Float(f) => format!("{}", f),
-        Value::Text(s) => s.clone(),
-        Value::Boolean(b) => b.to_string(),
-        Value::Date(d) => d.clone(),
-        Value::Time(t) => t.clone(),
-        Value::DateTime(dt) => dt.clone(),
-        Value::Null => "NULL".to_string(),
-    }
 }

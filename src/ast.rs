@@ -81,14 +81,27 @@ pub enum GroupByClause {
 impl GroupByClause {
     pub fn exprs(&self) -> &[Expression] {
         match self {
-            GroupByClause::Simple(exprs) => exprs,
-            GroupByClause::Rollup(exprs) => exprs,
-            GroupByClause::Cube(exprs) => exprs,
+            GroupByClause::Simple(exprs)
+            | GroupByClause::Rollup(exprs)
+            | GroupByClause::Cube(exprs) => exprs,
+            GroupByClause::GroupingSets(sets) => sets.first().map(Vec::as_slice).unwrap_or(&[]),
+        }
+    }
+
+    pub(crate) fn visit_mut_expressions(&mut self, f: &mut impl FnMut(&mut Expression)) {
+        match self {
+            GroupByClause::Simple(exprs)
+            | GroupByClause::Rollup(exprs)
+            | GroupByClause::Cube(exprs) => {
+                for expr in exprs {
+                    expr.visit_mut(f);
+                }
+            }
             GroupByClause::GroupingSets(sets) => {
-                if let Some(first) = sets.first() {
-                    first
-                } else {
-                    &[]
+                for set in sets {
+                    for expr in set {
+                        expr.visit_mut(f);
+                    }
                 }
             }
         }
@@ -455,6 +468,219 @@ pub enum Expression {
         right: Box<Expression>,
         not: bool,
     },
+}
+
+impl Expression {
+    pub(crate) fn try_map_subexpressions<E>(
+        &self,
+        f: &mut impl FnMut(&Expression) -> Result<Expression, E>,
+    ) -> Result<Expression, E> {
+        Ok(match self {
+            Expression::BinaryOp { left, op, right } => Expression::BinaryOp {
+                left: Box::new(f(left)?),
+                op: op.clone(),
+                right: Box::new(f(right)?),
+            },
+            Expression::UnaryOp { op, expr } => Expression::UnaryOp {
+                op: op.clone(),
+                expr: Box::new(f(expr)?),
+            },
+            Expression::In { left, values } => Expression::In {
+                left: Box::new(f(left)?),
+                values: values.iter().map(&mut *f).collect::<Result<Vec<_>, _>>()?,
+            },
+            Expression::IsNull { expr, not } => Expression::IsNull {
+                expr: Box::new(f(expr)?),
+                not: *not,
+            },
+            Expression::Any { left, op, subquery } => Expression::Any {
+                left: Box::new(f(left)?),
+                op: op.clone(),
+                subquery: subquery.clone(),
+            },
+            Expression::All { left, op, subquery } => Expression::All {
+                left: Box::new(f(left)?),
+                op: op.clone(),
+                subquery: subquery.clone(),
+            },
+            Expression::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => Expression::Case {
+                operand: operand.as_deref().map(&mut *f).transpose()?.map(Box::new),
+                when_clauses: when_clauses
+                    .iter()
+                    .map(|(condition, result)| Ok((f(condition)?, f(result)?)))
+                    .collect::<Result<Vec<_>, _>>()?,
+                else_clause: else_clause
+                    .as_deref()
+                    .map(&mut *f)
+                    .transpose()?
+                    .map(Box::new),
+            },
+            Expression::ScalarFunction { name, args } => Expression::ScalarFunction {
+                name: name.clone(),
+                args: args.iter().map(&mut *f).collect::<Result<Vec<_>, _>>()?,
+            },
+            Expression::Cast { expr, data_type } => Expression::Cast {
+                expr: Box::new(f(expr)?),
+                data_type: data_type.clone(),
+            },
+            Expression::IsDistinctFrom { left, right, not } => Expression::IsDistinctFrom {
+                left: Box::new(f(left)?),
+                right: Box::new(f(right)?),
+                not: *not,
+            },
+            _ => self.clone(),
+        })
+    }
+
+    pub(crate) fn visit_mut(&mut self, f: &mut impl FnMut(&mut Expression)) {
+        f(self);
+        match self {
+            Expression::BinaryOp { left, right, .. }
+            | Expression::IsDistinctFrom { left, right, .. } => {
+                left.visit_mut(f);
+                right.visit_mut(f);
+            }
+            Expression::UnaryOp { expr, .. }
+            | Expression::IsNull { expr, .. }
+            | Expression::Cast { expr, .. } => expr.visit_mut(f),
+            Expression::In { left, values } => {
+                left.visit_mut(f);
+                for value in values {
+                    value.visit_mut(f);
+                }
+            }
+            Expression::Any { left, .. } | Expression::All { left, .. } => left.visit_mut(f),
+            Expression::Function(aggregate) => {
+                aggregate.expr.visit_mut(f);
+                if let Some(filter) = aggregate.filter.as_mut() {
+                    filter.visit_mut(f);
+                }
+            }
+            Expression::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => {
+                if let Some(operand) = operand {
+                    operand.visit_mut(f);
+                }
+                for (condition, result) in when_clauses {
+                    condition.visit_mut(f);
+                    result.visit_mut(f);
+                }
+                if let Some(else_clause) = else_clause {
+                    else_clause.visit_mut(f);
+                }
+            }
+            Expression::ScalarFunction { args, .. } => {
+                for arg in args {
+                    arg.visit_mut(f);
+                }
+            }
+            Expression::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for arg in args {
+                    arg.visit_mut(f);
+                }
+                for expr in partition_by {
+                    expr.visit_mut(f);
+                }
+                for item in order_by {
+                    item.expr.visit_mut(f);
+                }
+            }
+            Expression::Column(_)
+            | Expression::Subquery(_)
+            | Expression::Exists(_)
+            | Expression::Value(_)
+            | Expression::Default => {}
+        }
+    }
+
+    pub(crate) fn try_visit<B>(
+        &self,
+        f: &mut impl FnMut(&Expression) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        f(self)?;
+        match self {
+            Expression::BinaryOp { left, right, .. }
+            | Expression::IsDistinctFrom { left, right, .. } => {
+                left.try_visit(f)?;
+                right.try_visit(f)
+            }
+            Expression::UnaryOp { expr, .. }
+            | Expression::IsNull { expr, .. }
+            | Expression::Cast { expr, .. } => expr.try_visit(f),
+            Expression::In { left, values } => {
+                left.try_visit(f)?;
+                for value in values {
+                    value.try_visit(f)?;
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+            Expression::Any { left, .. } | Expression::All { left, .. } => left.try_visit(f),
+            Expression::Function(aggregate) => {
+                aggregate.expr.try_visit(f)?;
+                if let Some(filter) = aggregate.filter.as_deref() {
+                    filter.try_visit(f)?;
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+            Expression::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => {
+                if let Some(operand) = operand.as_deref() {
+                    operand.try_visit(f)?;
+                }
+                for (condition, result) in when_clauses {
+                    condition.try_visit(f)?;
+                    result.try_visit(f)?;
+                }
+                if let Some(else_clause) = else_clause.as_deref() {
+                    else_clause.try_visit(f)?;
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+            Expression::ScalarFunction { args, .. } => {
+                for arg in args {
+                    arg.try_visit(f)?;
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+            Expression::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for arg in args {
+                    arg.try_visit(f)?;
+                }
+                for expr in partition_by {
+                    expr.try_visit(f)?;
+                }
+                for item in order_by {
+                    item.expr.try_visit(f)?;
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+            Expression::Column(_)
+            | Expression::Subquery(_)
+            | Expression::Exists(_)
+            | Expression::Value(_)
+            | Expression::Default => std::ops::ControlFlow::Continue(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

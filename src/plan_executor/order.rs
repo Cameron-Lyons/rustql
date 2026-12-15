@@ -197,78 +197,9 @@ impl<'a> PlanExecutor<'a> {
             Expression::Function(agg) => Ok(Expression::Value(
                 self.lookup_sort_aggregate_value(columns, row, agg)?,
             )),
-            Expression::BinaryOp { left, op, right } => Ok(Expression::BinaryOp {
-                left: Box::new(self.materialize_sort_expression(left, columns, row)?),
-                op: op.clone(),
-                right: Box::new(self.materialize_sort_expression(right, columns, row)?),
+            _ => expr.try_map_subexpressions(&mut |child| {
+                self.materialize_sort_expression(child, columns, row)
             }),
-            Expression::UnaryOp { op, expr } => Ok(Expression::UnaryOp {
-                op: op.clone(),
-                expr: Box::new(self.materialize_sort_expression(expr, columns, row)?),
-            }),
-            Expression::In { left, values } => Ok(Expression::In {
-                left: Box::new(self.materialize_sort_expression(left, columns, row)?),
-                values: values
-                    .iter()
-                    .map(|value| self.materialize_sort_expression(value, columns, row))
-                    .collect::<Result<Vec<_>, _>>()?,
-            }),
-            Expression::IsNull { expr, not } => Ok(Expression::IsNull {
-                expr: Box::new(self.materialize_sort_expression(expr, columns, row)?),
-                not: *not,
-            }),
-            Expression::Any { left, op, subquery } => Ok(Expression::Any {
-                left: Box::new(self.materialize_sort_expression(left, columns, row)?),
-                op: op.clone(),
-                subquery: subquery.clone(),
-            }),
-            Expression::All { left, op, subquery } => Ok(Expression::All {
-                left: Box::new(self.materialize_sort_expression(left, columns, row)?),
-                op: op.clone(),
-                subquery: subquery.clone(),
-            }),
-            Expression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => Ok(Expression::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|expr| self.materialize_sort_expression(expr, columns, row))
-                    .transpose()?
-                    .map(Box::new),
-                when_clauses: when_clauses
-                    .iter()
-                    .map(|(when_expr, then_expr)| {
-                        Ok((
-                            self.materialize_sort_expression(when_expr, columns, row)?,
-                            self.materialize_sort_expression(then_expr, columns, row)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, RustqlError>>()?,
-                else_clause: else_clause
-                    .as_ref()
-                    .map(|expr| self.materialize_sort_expression(expr, columns, row))
-                    .transpose()?
-                    .map(Box::new),
-            }),
-            Expression::ScalarFunction { name, args } => Ok(Expression::ScalarFunction {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.materialize_sort_expression(arg, columns, row))
-                    .collect::<Result<_, _>>()?,
-            }),
-            Expression::Cast { expr, data_type } => Ok(Expression::Cast {
-                expr: Box::new(self.materialize_sort_expression(expr, columns, row)?),
-                data_type: data_type.clone(),
-            }),
-            Expression::IsDistinctFrom { left, right, not } => Ok(Expression::IsDistinctFrom {
-                left: Box::new(self.materialize_sort_expression(left, columns, row)?),
-                right: Box::new(self.materialize_sort_expression(right, columns, row)?),
-                not: *not,
-            }),
-            _ => Ok(expr.clone()),
         }
     }
 

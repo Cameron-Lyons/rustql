@@ -66,7 +66,7 @@ impl Ord for OrderedF64 {
     }
 }
 
-pub(crate) enum IdentityProbe {
+enum IdentityProbe {
     /// The row's canonical form was recorded before, at this position.
     Hit(usize),
     /// No previously recorded row can be identity-equal to this one.
@@ -80,20 +80,20 @@ pub(crate) enum IdentityProbe {
 /// epsilon-close numeric candidate are proven new through per-column value
 /// trees, so the linear identity scan runs only for ambiguous, epsilon-close
 /// keys.
-pub(crate) struct RowIdentityIndex {
+struct RowIdentityIndex {
     exact: HashMap<Vec<IdentityCell>, usize>,
     numeric_columns: HashMap<usize, BTreeSet<OrderedF64>>,
 }
 
 impl RowIdentityIndex {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             exact: HashMap::new(),
             numeric_columns: HashMap::new(),
         }
     }
 
-    pub(crate) fn probe(&self, row: &[Value]) -> IdentityProbe {
+    fn probe(&self, row: &[Value]) -> IdentityProbe {
         if let Some(&index) = self.exact.get(&identity_cells(row)) {
             return IdentityProbe::Hit(index);
         }
@@ -119,7 +119,7 @@ impl RowIdentityIndex {
         IdentityProbe::MaybeEqual
     }
 
-    pub(crate) fn record(&mut self, row: &[Value], index: usize) {
+    fn record(&mut self, row: &[Value], index: usize) {
         // Keep the first position for a canonical form, matching what a
         // linear scan over insertion order would find.
         self.exact.entry(identity_cells(row)).or_insert(index);
@@ -142,110 +142,123 @@ fn finite_numeric_cell(value: &Value) -> Option<f64> {
     }
 }
 
-pub(crate) struct SqlRowSet {
-    non_numeric_seen: BTreeSet<Vec<Value>>,
-    numeric_seen: Vec<Vec<Value>>,
+pub(crate) struct SqlRowMap<V> {
+    non_numeric: BTreeMap<Vec<Value>, V>,
+    numeric: Vec<(Vec<Value>, V)>,
     numeric_index: RowIdentityIndex,
 }
 
-impl SqlRowSet {
+impl<V> SqlRowMap<V> {
     pub(crate) fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            non_numeric_seen: BTreeSet::new(),
-            numeric_seen: Vec::new(),
+            non_numeric: BTreeMap::new(),
+            numeric: Vec::with_capacity(capacity),
             numeric_index: RowIdentityIndex::new(),
         }
     }
 
-    pub(crate) fn insert(&mut self, row: Vec<Value>) -> bool {
-        if row_has_finite_numeric_value(&row) {
-            let existing = match self.numeric_index.probe(&row) {
-                IdentityProbe::Hit(_) => return false,
+    pub(crate) fn is_empty(&self) -> bool {
+        self.non_numeric.is_empty() && self.numeric.is_empty()
+    }
+
+    pub(crate) fn entry_or_insert_with(
+        &mut self,
+        key: Vec<Value>,
+        default: impl FnOnce() -> V,
+    ) -> (&mut V, bool) {
+        if row_has_finite_numeric_value(&key) {
+            let existing = match self.numeric_index.probe(&key) {
+                IdentityProbe::Hit(index) => return (&mut self.numeric[index].1, false),
                 IdentityProbe::New => None,
                 IdentityProbe::MaybeEqual => self
-                    .numeric_seen
+                    .numeric
                     .iter()
-                    .position(|seen| rows_equal_for_sql_identity(seen, &row)),
+                    .position(|(candidate, _)| rows_equal_for_sql_identity(candidate, &key)),
             };
             match existing {
                 Some(index) => {
-                    self.numeric_index.record(&row, index);
-                    false
+                    self.numeric_index.record(&key, index);
+                    (&mut self.numeric[index].1, false)
                 }
                 None => {
-                    self.numeric_index.record(&row, self.numeric_seen.len());
-                    self.numeric_seen.push(row);
-                    true
+                    let index = self.numeric.len();
+                    self.numeric_index.record(&key, index);
+                    self.numeric.push((key, default()));
+                    (&mut self.numeric[index].1, true)
                 }
             }
         } else {
-            self.non_numeric_seen.insert(row)
-        }
-    }
-}
-
-pub(crate) struct SqlRowMultiset {
-    non_numeric_counts: BTreeMap<Vec<Value>, usize>,
-    numeric_counts: Vec<(Vec<Value>, usize)>,
-    numeric_index: RowIdentityIndex,
-}
-
-impl SqlRowMultiset {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            non_numeric_counts: BTreeMap::new(),
-            numeric_counts: Vec::with_capacity(capacity),
-            numeric_index: RowIdentityIndex::new(),
+            let mut inserted = false;
+            let value = self.non_numeric.entry(key).or_insert_with(|| {
+                inserted = true;
+                default()
+            });
+            (value, inserted)
         }
     }
 
-    pub(crate) fn add(&mut self, row: Vec<Value>) -> bool {
-        if row_has_finite_numeric_value(&row) {
-            let scanned = match self.numeric_index.probe(&row) {
-                IdentityProbe::Hit(index) => {
-                    self.numeric_counts[index].1 += 1;
-                    return false;
-                }
-                IdentityProbe::New => None,
-                IdentityProbe::MaybeEqual => self
-                    .numeric_counts
-                    .iter()
-                    .position(|(candidate, _)| rows_equal_for_sql_identity(candidate, &row)),
-            };
-            match scanned {
-                Some(index) => {
-                    self.numeric_index.record(&row, index);
-                    self.numeric_counts[index].1 += 1;
-                    false
-                }
-                None => {
-                    self.numeric_index.record(&row, self.numeric_counts.len());
-                    self.numeric_counts.push((row, 1));
-                    true
-                }
-            }
-        } else {
-            let count = self.non_numeric_counts.entry(row).or_insert(0);
-            let is_new = *count == 0;
-            *count += 1;
-            is_new
-        }
-    }
-
-    pub(crate) fn count(&self, row: &[Value]) -> usize {
-        if row_has_finite_numeric_value(row) {
-            let index = match self.numeric_index.probe(row) {
+    pub(crate) fn get(&self, key: &[Value]) -> Option<&V> {
+        if row_has_finite_numeric_value(key) {
+            let index = match self.numeric_index.probe(key) {
                 IdentityProbe::Hit(index) => Some(index),
                 IdentityProbe::New => None,
                 IdentityProbe::MaybeEqual => self
-                    .numeric_counts
+                    .numeric
                     .iter()
-                    .position(|(candidate, _)| rows_equal_for_sql_identity(candidate, row)),
+                    .position(|(candidate, _)| rows_equal_for_sql_identity(candidate, key)),
             };
-            index.map(|index| self.numeric_counts[index].1).unwrap_or(0)
+            index.map(|index| &self.numeric[index].1)
         } else {
-            self.non_numeric_counts.get(row).copied().unwrap_or(0)
+            self.non_numeric.get(key)
         }
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<(Vec<Value>, V)> {
+        let mut entries = Vec::with_capacity(self.non_numeric.len() + self.numeric.len());
+        entries.extend(self.non_numeric);
+        entries.extend(self.numeric);
+        entries
+    }
+
+    pub(crate) fn into_values(self) -> Vec<V> {
+        let mut values = Vec::with_capacity(self.non_numeric.len() + self.numeric.len());
+        values.extend(self.non_numeric.into_values());
+        values.extend(self.numeric.into_iter().map(|(_, value)| value));
+        values
+    }
+}
+
+pub(crate) struct SqlRowSet(SqlRowMap<()>);
+
+impl SqlRowSet {
+    pub(crate) fn new() -> Self {
+        Self(SqlRowMap::new())
+    }
+
+    pub(crate) fn insert(&mut self, row: Vec<Value>) -> bool {
+        self.0.entry_or_insert_with(row, || ()).1
+    }
+}
+
+pub(crate) struct SqlRowMultiset(SqlRowMap<usize>);
+
+impl SqlRowMultiset {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(SqlRowMap::with_capacity(capacity))
+    }
+
+    pub(crate) fn add(&mut self, row: Vec<Value>) -> bool {
+        let (count, is_new) = self.0.entry_or_insert_with(row, || 0);
+        *count += 1;
+        is_new
+    }
+
+    pub(crate) fn count(&self, row: &[Value]) -> usize {
+        self.0.get(row).copied().unwrap_or(0)
     }
 
     pub(crate) fn contains(&self, row: &[Value]) -> bool {
@@ -253,11 +266,11 @@ impl SqlRowMultiset {
     }
 }
 
-pub(crate) fn row_has_finite_numeric_value(row: &[Value]) -> bool {
+fn row_has_finite_numeric_value(row: &[Value]) -> bool {
     row.iter().any(is_finite_numeric_value)
 }
 
-pub(crate) fn rows_equal_for_sql_identity(left: &[Value], right: &[Value]) -> bool {
+fn rows_equal_for_sql_identity(left: &[Value], right: &[Value]) -> bool {
     left.len() == right.len()
         && left
             .iter()

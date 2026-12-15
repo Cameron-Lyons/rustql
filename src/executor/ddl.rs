@@ -262,7 +262,6 @@ pub fn execute_alter_table(
                 context,
                 WalEntry::AlterAddColumn {
                     table: stmt.table.clone(),
-                    column_name: col_def.name.clone(),
                 },
             );
             save_if_not_in_transaction(context, &db)?;
@@ -341,12 +340,11 @@ pub fn execute_alter_table(
                     ));
                 }
             }
-            table.constraints.push(constraint.clone());
+            table.constraints.push(constraint);
             super::record_wal_entry(
                 context,
                 WalEntry::AlterAddConstraint {
                     table: stmt.table.clone(),
-                    constraint: constraint.clone(),
                 },
             );
             save_if_not_in_transaction(context, &db)?;
@@ -461,73 +459,11 @@ fn rename_optional_expression_columns(
 }
 
 fn rename_expression_columns(expression: &mut Expression, old_name: &str, new_name: &str) {
-    match expression {
-        Expression::Column(column) => rename_column_identifier(column, old_name, new_name),
-        Expression::BinaryOp { left, right, .. }
-        | Expression::IsDistinctFrom { left, right, .. } => {
-            rename_expression_columns(left, old_name, new_name);
-            rename_expression_columns(right, old_name, new_name);
+    expression.visit_mut(&mut |node| {
+        if let Expression::Column(column) = node {
+            rename_column_identifier(column, old_name, new_name);
         }
-        Expression::UnaryOp { expr, .. }
-        | Expression::IsNull { expr, .. }
-        | Expression::Cast { expr, .. } => rename_expression_columns(expr, old_name, new_name),
-        Expression::In { left, values } => {
-            rename_expression_columns(left, old_name, new_name);
-            for value in values {
-                rename_expression_columns(value, old_name, new_name);
-            }
-        }
-        Expression::Any { left, .. } | Expression::All { left, .. } => {
-            rename_expression_columns(left, old_name, new_name);
-        }
-        Expression::Function(aggregate) => {
-            rename_expression_columns(&mut aggregate.expr, old_name, new_name);
-            if let Some(filter) = &mut aggregate.filter {
-                rename_expression_columns(filter, old_name, new_name);
-            }
-        }
-        Expression::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(operand) = operand {
-                rename_expression_columns(operand, old_name, new_name);
-            }
-            for (when, then) in when_clauses {
-                rename_expression_columns(when, old_name, new_name);
-                rename_expression_columns(then, old_name, new_name);
-            }
-            if let Some(else_clause) = else_clause {
-                rename_expression_columns(else_clause, old_name, new_name);
-            }
-        }
-        Expression::ScalarFunction { args, .. } => {
-            for arg in args {
-                rename_expression_columns(arg, old_name, new_name);
-            }
-        }
-        Expression::WindowFunction {
-            args,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            for arg in args {
-                rename_expression_columns(arg, old_name, new_name);
-            }
-            for partition in partition_by {
-                rename_expression_columns(partition, old_name, new_name);
-            }
-            for order in order_by {
-                rename_expression_columns(&mut order.expr, old_name, new_name);
-            }
-        }
-        Expression::Default
-        | Expression::Value(_)
-        | Expression::Subquery(_)
-        | Expression::Exists(_) => {}
-    }
+    });
 }
 
 fn rename_column_identifier(column: &mut String, old_name: &str, new_name: &str) {
