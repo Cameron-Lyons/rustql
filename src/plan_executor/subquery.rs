@@ -119,7 +119,7 @@ fn subquery_needs_outer_scope(
 }
 
 fn subquery_expression_refs(subquery: &SelectStatement) -> Vec<&Expression> {
-    let mut expressions = Vec::with_capacity(subquery_expression_ref_capacity(subquery));
+    let mut expressions = Vec::new();
 
     for column in &subquery.columns {
         match column {
@@ -162,109 +162,20 @@ fn subquery_expression_refs(subquery: &SelectStatement) -> Vec<&Expression> {
     expressions
 }
 
-fn subquery_expression_ref_capacity(subquery: &SelectStatement) -> usize {
-    let column_refs = subquery
-        .columns
-        .iter()
-        .map(|column| match column {
-            Column::Function(aggregate) => 1 + usize::from(aggregate.filter.is_some()),
-            Column::Expression { .. } => 1,
-            Column::All | Column::Named { .. } | Column::Subquery(_) => 0,
-        })
-        .sum::<usize>();
-
-    column_refs
-        + usize::from(subquery.where_clause.is_some())
-        + subquery
-            .group_by
-            .as_ref()
-            .map(|group_by| group_by.exprs().len())
-            .unwrap_or(0)
-        + usize::from(subquery.having.is_some())
-        + subquery
-            .distinct_on
-            .as_ref()
-            .map(|distinct_on| distinct_on.len())
-            .unwrap_or(0)
-        + subquery
-            .order_by
-            .as_ref()
-            .map(|order_by| order_by.len())
-            .unwrap_or(0)
-        + subquery
-            .joins
-            .iter()
-            .filter(|join| join.on.is_some())
-            .count()
-}
-
 fn expression_needs_outer_scope(
     expr: &Expression,
     local_columns: &HashSet<String>,
     outer_columns: &[ColumnDefinition],
 ) -> bool {
-    match expr {
-        Expression::Column(name) => column_needs_outer_scope(name, local_columns, outer_columns),
-        Expression::BinaryOp { left, right, .. }
-        | Expression::IsDistinctFrom { left, right, .. } => {
-            expression_needs_outer_scope(left, local_columns, outer_columns)
-                || expression_needs_outer_scope(right, local_columns, outer_columns)
+    expr.try_visit(&mut |node| match node {
+        Expression::Column(name)
+            if column_needs_outer_scope(name, local_columns, outer_columns) =>
+        {
+            std::ops::ControlFlow::Break(())
         }
-        Expression::UnaryOp { expr, .. }
-        | Expression::IsNull { expr, .. }
-        | Expression::Cast { expr, .. } => {
-            expression_needs_outer_scope(expr, local_columns, outer_columns)
-        }
-        Expression::In { left, values } => {
-            expression_needs_outer_scope(left, local_columns, outer_columns)
-                || values
-                    .iter()
-                    .any(|value| expression_needs_outer_scope(value, local_columns, outer_columns))
-        }
-        Expression::Any { left, .. } | Expression::All { left, .. } => {
-            expression_needs_outer_scope(left, local_columns, outer_columns)
-        }
-        Expression::Function(aggregate) => {
-            expression_needs_outer_scope(&aggregate.expr, local_columns, outer_columns)
-                || aggregate.filter.as_deref().is_some_and(|filter| {
-                    expression_needs_outer_scope(filter, local_columns, outer_columns)
-                })
-        }
-        Expression::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand.as_deref().is_some_and(|expr| {
-                expression_needs_outer_scope(expr, local_columns, outer_columns)
-            }) || when_clauses.iter().any(|(condition, result)| {
-                expression_needs_outer_scope(condition, local_columns, outer_columns)
-                    || expression_needs_outer_scope(result, local_columns, outer_columns)
-            }) || else_clause.as_deref().is_some_and(|expr| {
-                expression_needs_outer_scope(expr, local_columns, outer_columns)
-            })
-        }
-        Expression::ScalarFunction { args, .. } => args
-            .iter()
-            .any(|arg| expression_needs_outer_scope(arg, local_columns, outer_columns)),
-        Expression::WindowFunction {
-            args,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            args.iter()
-                .chain(partition_by.iter())
-                .any(|expr| expression_needs_outer_scope(expr, local_columns, outer_columns))
-                || order_by.iter().any(|item| {
-                    expression_needs_outer_scope(&item.expr, local_columns, outer_columns)
-                })
-        }
-        Expression::Subquery(_)
-        | Expression::Exists(_)
-        | Expression::Value(_)
-        | Expression::Default => false,
-    }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 fn column_needs_outer_scope(
@@ -368,7 +279,7 @@ impl OuterValueBinding {
             self.bind_expression(where_clause, outer_row);
         }
         if let Some(group_by) = bound.group_by.as_mut() {
-            self.bind_group_by(group_by, outer_row);
+            group_by.visit_mut_expressions(&mut |expr| self.bind_expression_leaf(expr, outer_row));
         }
         if let Some(having) = bound.having.as_mut() {
             self.bind_expression(having, outer_row);
@@ -407,96 +318,15 @@ impl OuterValueBinding {
         }
     }
 
-    fn bind_group_by(&self, group_by: &mut GroupByClause, outer_row: &[Value]) {
-        match group_by {
-            GroupByClause::Simple(exprs)
-            | GroupByClause::Rollup(exprs)
-            | GroupByClause::Cube(exprs) => {
-                for expr in exprs {
-                    self.bind_expression(expr, outer_row);
-                }
-            }
-            GroupByClause::GroupingSets(sets) => {
-                for set in sets {
-                    for expr in set {
-                        self.bind_expression(expr, outer_row);
-                    }
-                }
-            }
-        }
+    fn bind_expression(&self, expr: &mut Expression, outer_row: &[Value]) {
+        expr.visit_mut(&mut |node| self.bind_expression_leaf(node, outer_row));
     }
 
-    fn bind_expression(&self, expr: &mut Expression, outer_row: &[Value]) {
-        match expr {
-            Expression::Column(name) => {
-                if let Some(&index) = self.references.get(name.as_str()) {
-                    *expr = Expression::Value(outer_row_value(outer_row, index));
-                }
-            }
-            Expression::BinaryOp { left, right, .. }
-            | Expression::IsDistinctFrom { left, right, .. } => {
-                self.bind_expression(left, outer_row);
-                self.bind_expression(right, outer_row);
-            }
-            Expression::UnaryOp { expr, .. }
-            | Expression::IsNull { expr, .. }
-            | Expression::Cast { expr, .. } => self.bind_expression(expr, outer_row),
-            Expression::In { left, values } => {
-                self.bind_expression(left, outer_row);
-                for value in values {
-                    self.bind_expression(value, outer_row);
-                }
-            }
-            Expression::Any { left, .. } | Expression::All { left, .. } => {
-                self.bind_expression(left, outer_row);
-            }
-            Expression::Function(aggregate) => {
-                self.bind_expression(&mut aggregate.expr, outer_row);
-                if let Some(filter) = aggregate.filter.as_mut() {
-                    self.bind_expression(filter, outer_row);
-                }
-            }
-            Expression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => {
-                if let Some(operand) = operand {
-                    self.bind_expression(operand, outer_row);
-                }
-                for (condition, result) in when_clauses {
-                    self.bind_expression(condition, outer_row);
-                    self.bind_expression(result, outer_row);
-                }
-                if let Some(else_clause) = else_clause {
-                    self.bind_expression(else_clause, outer_row);
-                }
-            }
-            Expression::ScalarFunction { args, .. } => {
-                for arg in args {
-                    self.bind_expression(arg, outer_row);
-                }
-            }
-            Expression::WindowFunction {
-                args,
-                partition_by,
-                order_by,
-                ..
-            } => {
-                for arg in args {
-                    self.bind_expression(arg, outer_row);
-                }
-                for expr in partition_by {
-                    self.bind_expression(expr, outer_row);
-                }
-                for item in order_by {
-                    self.bind_expression(&mut item.expr, outer_row);
-                }
-            }
-            Expression::Subquery(_)
-            | Expression::Exists(_)
-            | Expression::Value(_)
-            | Expression::Default => {}
+    fn bind_expression_leaf(&self, expr: &mut Expression, outer_row: &[Value]) {
+        if let Expression::Column(name) = expr
+            && let Some(&index) = self.references.get(name.as_str())
+        {
+            *expr = Expression::Value(outer_row_value(outer_row, index));
         }
     }
 }
@@ -622,67 +452,19 @@ fn scan_expression_references(
     local_columns: &HashSet<String>,
     references: &mut HashMap<String, usize>,
 ) -> bool {
-    match expr {
-        Expression::Column(name) => {
-            record_outer_reference(name, outer_columns, local_columns, references)
+    expr.try_visit(&mut |node| match node {
+        Expression::Column(name)
+            if !record_outer_reference(name, outer_columns, local_columns, references) =>
+        {
+            std::ops::ControlFlow::Break(())
         }
         Expression::Subquery(_)
         | Expression::Exists(_)
         | Expression::Any { .. }
-        | Expression::All { .. } => false,
-        Expression::BinaryOp { left, right, .. }
-        | Expression::IsDistinctFrom { left, right, .. } => {
-            scan_expression_references(left, outer_columns, local_columns, references)
-                && scan_expression_references(right, outer_columns, local_columns, references)
-        }
-        Expression::UnaryOp { expr, .. }
-        | Expression::IsNull { expr, .. }
-        | Expression::Cast { expr, .. } => {
-            scan_expression_references(expr, outer_columns, local_columns, references)
-        }
-        Expression::In { left, values } => {
-            scan_expression_references(left, outer_columns, local_columns, references)
-                && values.iter().all(|value| {
-                    scan_expression_references(value, outer_columns, local_columns, references)
-                })
-        }
-        Expression::Function(aggregate) => {
-            scan_expression_references(&aggregate.expr, outer_columns, local_columns, references)
-                && aggregate.filter.as_deref().is_none_or(|filter| {
-                    scan_expression_references(filter, outer_columns, local_columns, references)
-                })
-        }
-        Expression::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand.as_deref().is_none_or(|operand| {
-                scan_expression_references(operand, outer_columns, local_columns, references)
-            }) && when_clauses.iter().all(|(condition, result)| {
-                scan_expression_references(condition, outer_columns, local_columns, references)
-                    && scan_expression_references(result, outer_columns, local_columns, references)
-            }) && else_clause.as_deref().is_none_or(|else_clause| {
-                scan_expression_references(else_clause, outer_columns, local_columns, references)
-            })
-        }
-        Expression::ScalarFunction { args, .. } => args
-            .iter()
-            .all(|arg| scan_expression_references(arg, outer_columns, local_columns, references)),
-        Expression::WindowFunction {
-            args,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            args.iter().chain(partition_by.iter()).all(|expr| {
-                scan_expression_references(expr, outer_columns, local_columns, references)
-            }) && order_by.iter().all(|item| {
-                scan_expression_references(&item.expr, outer_columns, local_columns, references)
-            })
-        }
-        Expression::Value(_) | Expression::Default => true,
-    }
+        | Expression::All { .. } => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_continue()
 }
 
 fn record_outer_reference(
@@ -817,7 +599,9 @@ fn rewrite_select_outer_references(
         rewrite_expression_outer_references(where_clause, outer_column_mappings, local_columns);
     }
     if let Some(group_by) = stmt.group_by.as_mut() {
-        rewrite_group_by_outer_references(group_by, outer_column_mappings, local_columns);
+        group_by.visit_mut_expressions(&mut |expr| {
+            rewrite_expression_outer_reference_leaf(expr, outer_column_mappings, local_columns);
+        });
     }
     if let Some(having) = stmt.having.as_mut() {
         rewrite_expression_outer_references(having, outer_column_mappings, local_columns);
@@ -866,128 +650,26 @@ fn rewrite_column_outer_references(
     }
 }
 
-fn rewrite_group_by_outer_references(
-    group_by: &mut GroupByClause,
-    outer_column_mappings: &[OuterColumnMapping],
-    local_columns: &HashSet<String>,
-) {
-    match group_by {
-        GroupByClause::Simple(exprs)
-        | GroupByClause::Rollup(exprs)
-        | GroupByClause::Cube(exprs) => {
-            for expr in exprs {
-                rewrite_expression_outer_references(expr, outer_column_mappings, local_columns);
-            }
-        }
-        GroupByClause::GroupingSets(sets) => {
-            for set in sets {
-                for expr in set {
-                    rewrite_expression_outer_references(expr, outer_column_mappings, local_columns);
-                }
-            }
-        }
-    }
-}
-
 fn rewrite_expression_outer_references(
     expr: &mut Expression,
     outer_column_mappings: &[OuterColumnMapping],
     local_columns: &HashSet<String>,
 ) {
-    match expr {
-        Expression::Column(name) => {
-            if let Some(scoped_name) =
-                scoped_outer_column_name(name, outer_column_mappings, local_columns)
-            {
-                *name = scoped_name;
-            }
-        }
-        Expression::BinaryOp { left, right, .. } => {
-            rewrite_expression_outer_references(left, outer_column_mappings, local_columns);
-            rewrite_expression_outer_references(right, outer_column_mappings, local_columns);
-        }
-        Expression::UnaryOp { expr, .. } | Expression::IsNull { expr, .. } => {
-            rewrite_expression_outer_references(expr, outer_column_mappings, local_columns);
-        }
-        Expression::In { left, values } => {
-            rewrite_expression_outer_references(left, outer_column_mappings, local_columns);
-            for value in values {
-                rewrite_expression_outer_references(value, outer_column_mappings, local_columns);
-            }
-        }
-        Expression::Any { left, .. } | Expression::All { left, .. } => {
-            rewrite_expression_outer_references(left, outer_column_mappings, local_columns);
-        }
-        Expression::Function(aggregate) => {
-            rewrite_expression_outer_references(
-                &mut aggregate.expr,
-                outer_column_mappings,
-                local_columns,
-            );
-            if let Some(filter) = aggregate.filter.as_mut() {
-                rewrite_expression_outer_references(filter, outer_column_mappings, local_columns);
-            }
-        }
-        Expression::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(operand) = operand {
-                rewrite_expression_outer_references(operand, outer_column_mappings, local_columns);
-            }
-            for (condition, result) in when_clauses {
-                rewrite_expression_outer_references(
-                    condition,
-                    outer_column_mappings,
-                    local_columns,
-                );
-                rewrite_expression_outer_references(result, outer_column_mappings, local_columns);
-            }
-            if let Some(else_clause) = else_clause {
-                rewrite_expression_outer_references(
-                    else_clause,
-                    outer_column_mappings,
-                    local_columns,
-                );
-            }
-        }
-        Expression::ScalarFunction { args, .. } => {
-            for arg in args {
-                rewrite_expression_outer_references(arg, outer_column_mappings, local_columns);
-            }
-        }
-        Expression::WindowFunction {
-            args,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            for arg in args {
-                rewrite_expression_outer_references(arg, outer_column_mappings, local_columns);
-            }
-            for expr in partition_by {
-                rewrite_expression_outer_references(expr, outer_column_mappings, local_columns);
-            }
-            for order_expr in order_by {
-                rewrite_expression_outer_references(
-                    &mut order_expr.expr,
-                    outer_column_mappings,
-                    local_columns,
-                );
-            }
-        }
-        Expression::Cast { expr, .. } => {
-            rewrite_expression_outer_references(expr, outer_column_mappings, local_columns);
-        }
-        Expression::IsDistinctFrom { left, right, .. } => {
-            rewrite_expression_outer_references(left, outer_column_mappings, local_columns);
-            rewrite_expression_outer_references(right, outer_column_mappings, local_columns);
-        }
-        Expression::Subquery(_)
-        | Expression::Exists(_)
-        | Expression::Value(_)
-        | Expression::Default => {}
+    expr.visit_mut(&mut |node| {
+        rewrite_expression_outer_reference_leaf(node, outer_column_mappings, local_columns);
+    });
+}
+
+fn rewrite_expression_outer_reference_leaf(
+    expr: &mut Expression,
+    outer_column_mappings: &[OuterColumnMapping],
+    local_columns: &HashSet<String>,
+) {
+    if let Expression::Column(name) = expr
+        && let Some(scoped_name) =
+            scoped_outer_column_name(name, outer_column_mappings, local_columns)
+    {
+        *name = scoped_name;
     }
 }
 

@@ -51,83 +51,8 @@ impl<'a> QueryPlanner<'a> {
             return Ok(resolved);
         }
 
-        Ok(match expr {
-            Expression::BinaryOp { left, op, right } => Expression::BinaryOp {
-                left: Box::new(self.resolve_order_by_expression(stmt, left, false)?),
-                op: op.clone(),
-                right: Box::new(self.resolve_order_by_expression(stmt, right, false)?),
-            },
-            Expression::UnaryOp { op, expr } => Expression::UnaryOp {
-                op: op.clone(),
-                expr: Box::new(self.resolve_order_by_expression(stmt, expr, false)?),
-            },
-            Expression::In { left, values } => Expression::In {
-                left: Box::new(self.resolve_order_by_expression(stmt, left, false)?),
-                values: values
-                    .iter()
-                    .map(|value| self.resolve_order_by_expression(stmt, value, false))
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
-            Expression::IsNull { expr, not } => Expression::IsNull {
-                expr: Box::new(self.resolve_order_by_expression(stmt, expr, false)?),
-                not: *not,
-            },
-            Expression::Any { left, op, subquery } => Expression::Any {
-                left: Box::new(self.resolve_order_by_expression(stmt, left, false)?),
-                op: op.clone(),
-                subquery: subquery.clone(),
-            },
-            Expression::All { left, op, subquery } => Expression::All {
-                left: Box::new(self.resolve_order_by_expression(stmt, left, false)?),
-                op: op.clone(),
-                subquery: subquery.clone(),
-            },
-            Expression::ScalarFunction { name, args } => Expression::ScalarFunction {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.resolve_order_by_expression(stmt, arg, false))
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
-            Expression::Cast { expr, data_type } => Expression::Cast {
-                expr: Box::new(self.resolve_order_by_expression(stmt, expr, false)?),
-                data_type: data_type.clone(),
-            },
-            Expression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => Expression::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|expr| {
-                        self.resolve_order_by_expression(stmt, expr, false)
-                            .map(Box::new)
-                    })
-                    .transpose()?,
-                when_clauses: when_clauses
-                    .iter()
-                    .map(|(condition, result)| {
-                        Ok((
-                            self.resolve_order_by_expression(stmt, condition, false)?,
-                            self.resolve_order_by_expression(stmt, result, false)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, RustqlError>>()?,
-                else_clause: else_clause
-                    .as_ref()
-                    .map(|expr| {
-                        self.resolve_order_by_expression(stmt, expr, false)
-                            .map(Box::new)
-                    })
-                    .transpose()?,
-            },
-            Expression::IsDistinctFrom { left, right, not } => Expression::IsDistinctFrom {
-                left: Box::new(self.resolve_order_by_expression(stmt, left, false)?),
-                right: Box::new(self.resolve_order_by_expression(stmt, right, false)?),
-                not: *not,
-            },
-            _ => expr.clone(),
+        expr.try_map_subexpressions(&mut |child| {
+            self.resolve_order_by_expression(stmt, child, false)
         })
     }
 

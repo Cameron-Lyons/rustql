@@ -4,9 +4,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use super::expr::{
-    IdentityProbe, RowIdentityIndex, compare_order_values, compare_values_for_sort,
-    evaluate_value_expression, resolve_column_index, row_has_finite_numeric_value,
-    rows_equal_for_sql_identity,
+    SqlRowMap, compare_order_values, compare_values_for_sort, evaluate_value_expression,
+    resolve_column_index,
 };
 
 pub(crate) const DEFAULT_PERCENTILE_FRACTION: f64 = 0.5;
@@ -44,55 +43,17 @@ pub(crate) fn format_aggregate_header(agg: &AggregateFunction) -> String {
     format!("{}({}{})", func_name, distinct_str, expr_str)
 }
 
-struct WindowPartitionGroups {
-    non_numeric_groups: BTreeMap<Vec<Value>, Vec<usize>>,
-    numeric_groups: Vec<(Vec<Value>, Vec<usize>)>,
-    numeric_index: RowIdentityIndex,
-}
-
-impl WindowPartitionGroups {
-    fn new() -> Self {
-        Self {
-            non_numeric_groups: BTreeMap::new(),
-            numeric_groups: Vec::new(),
-            numeric_index: RowIdentityIndex::new(),
-        }
-    }
-
-    fn insert(&mut self, key: Vec<Value>, idx: usize) {
-        if row_has_finite_numeric_value(&key) {
-            let scanned = match self.numeric_index.probe(&key) {
-                IdentityProbe::Hit(index) => {
-                    self.numeric_groups[index].1.push(idx);
-                    return;
-                }
-                IdentityProbe::New => None,
-                IdentityProbe::MaybeEqual => self
-                    .numeric_groups
-                    .iter()
-                    .position(|(candidate, _)| rows_equal_for_sql_identity(candidate, &key)),
-            };
-            match scanned {
-                Some(index) => {
-                    self.numeric_index.record(&key, index);
-                    self.numeric_groups[index].1.push(idx);
-                }
-                None => {
-                    self.numeric_index.record(&key, self.numeric_groups.len());
-                    self.numeric_groups.push((key, vec![idx]));
-                }
-            }
-        } else {
-            self.non_numeric_groups.entry(key).or_default().push(idx);
-        }
-    }
-
-    fn into_groups(self) -> Vec<Vec<usize>> {
-        let mut groups =
-            Vec::with_capacity(self.non_numeric_groups.len() + self.numeric_groups.len());
-        groups.extend(self.non_numeric_groups.into_values());
-        groups.extend(self.numeric_groups.into_iter().map(|(_, indices)| indices));
-        groups
+fn resolve_frame_bound(
+    bound: &WindowFrameBound,
+    partition_len: usize,
+    current_pos: usize,
+) -> usize {
+    match bound {
+        WindowFrameBound::UnboundedPreceding => 0,
+        WindowFrameBound::Preceding(n) => current_pos.saturating_sub(*n),
+        WindowFrameBound::CurrentRow => current_pos,
+        WindowFrameBound::Following(n) => (current_pos + n).min(partition_len.saturating_sub(1)),
+        WindowFrameBound::UnboundedFollowing => partition_len.saturating_sub(1),
     }
 }
 
@@ -103,27 +64,10 @@ fn resolve_frame_bounds(
     current_pos: usize,
 ) -> (usize, usize) {
     match frame {
-        Some(f) => {
-            let start = match f.start {
-                WindowFrameBound::UnboundedPreceding => 0,
-                WindowFrameBound::Preceding(n) => current_pos.saturating_sub(n),
-                WindowFrameBound::CurrentRow => current_pos,
-                WindowFrameBound::Following(n) => {
-                    (current_pos + n).min(partition_len.saturating_sub(1))
-                }
-                WindowFrameBound::UnboundedFollowing => partition_len.saturating_sub(1),
-            };
-            let end = match f.end {
-                WindowFrameBound::UnboundedPreceding => 0,
-                WindowFrameBound::Preceding(n) => current_pos.saturating_sub(n),
-                WindowFrameBound::CurrentRow => current_pos,
-                WindowFrameBound::Following(n) => {
-                    (current_pos + n).min(partition_len.saturating_sub(1))
-                }
-                WindowFrameBound::UnboundedFollowing => partition_len.saturating_sub(1),
-            };
-            (start, end)
-        }
+        Some(f) => (
+            resolve_frame_bound(&f.start, partition_len, current_pos),
+            resolve_frame_bound(&f.end, partition_len, current_pos),
+        ),
         None => {
             if has_order_by {
                 (0, current_pos)
@@ -409,7 +353,7 @@ fn frame_values(
 }
 
 #[derive(Default)]
-struct NumericSummary {
+pub(crate) struct NumericSummary {
     count: usize,
     sum: f64,
     mean: f64,
@@ -417,7 +361,7 @@ struct NumericSummary {
 }
 
 impl NumericSummary {
-    fn push(&mut self, value: f64) {
+    pub(crate) fn push(&mut self, value: f64) {
         self.count += 1;
         self.sum += value;
         let delta = value - self.mean;
@@ -426,7 +370,7 @@ impl NumericSummary {
         self.m2 += delta * delta2;
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
@@ -434,7 +378,7 @@ impl NumericSummary {
         self.sum / self.count as f64
     }
 
-    fn variance(&self) -> f64 {
+    pub(crate) fn variance(&self) -> f64 {
         self.m2 / self.count as f64
     }
 }
@@ -467,50 +411,37 @@ fn numeric_values(values: &[Value]) -> Vec<f64> {
         .collect()
 }
 
-fn evaluate_non_negative_window_arg(
+fn evaluate_window_int_arg(
     name: &str,
     args: &[Expression],
     arg_idx: usize,
-    default: usize,
+    positive: bool,
     columns: &[ColumnDefinition],
     row: &[Value],
 ) -> Result<usize, RustqlError> {
     let Some(expr) = args.get(arg_idx) else {
-        return Ok(default);
+        return Ok(1);
     };
-
+    let (min_value, noun, bound_msg) = if positive {
+        (1, "argument", "must be positive")
+    } else {
+        (0, "offset", "cannot be negative")
+    };
     match evaluate_value_expression(expr, columns, row)? {
-        Value::Integer(value) if value >= 0 => Ok(value as usize),
+        Value::Integer(value) if value >= min_value => Ok(value as usize),
         Value::Integer(_) => Err(RustqlError::TypeMismatch(format!(
-            "{name} offset cannot be negative"
+            "{name} {noun} {bound_msg}"
         ))),
         _ => Err(RustqlError::TypeMismatch(format!(
-            "{name} offset must be an integer"
+            "{name} {noun} must be an integer"
         ))),
     }
 }
 
-fn evaluate_positive_window_arg(
-    name: &str,
-    args: &[Expression],
-    arg_idx: usize,
-    default: usize,
-    columns: &[ColumnDefinition],
-    row: &[Value],
-) -> Result<usize, RustqlError> {
-    let Some(expr) = args.get(arg_idx) else {
-        return Ok(default);
-    };
-
-    match evaluate_value_expression(expr, columns, row)? {
-        Value::Integer(value) if value > 0 => Ok(value as usize),
-        Value::Integer(_) => Err(RustqlError::TypeMismatch(format!(
-            "{name} argument must be positive"
-        ))),
-        _ => Err(RustqlError::TypeMismatch(format!(
-            "{name} argument must be an integer"
-        ))),
-    }
+fn eval_window_arg0(args: &[Expression], columns: &[ColumnDefinition], row: &[Value]) -> Value {
+    args.first()
+        .and_then(|expr| evaluate_value_expression(expr, columns, row).ok())
+        .unwrap_or(Value::Null)
 }
 
 fn evaluate_window_function_outputs(
@@ -552,16 +483,19 @@ fn evaluate_window_function_outputs(
                 .iter()
                 .map(|expr| resolve_row_value_source(expr, columns))
                 .collect();
-            let mut partition_groups = WindowPartitionGroups::new();
+            let mut partition_groups: SqlRowMap<Vec<usize>> = SqlRowMap::new();
             for (idx, row) in rows.iter().enumerate() {
                 let key: Vec<Value> = partition_sources
                     .iter()
                     .map(|source| evaluate_row_value_source(source, columns, row))
                     .collect();
-                partition_groups.insert(key, idx);
+                partition_groups
+                    .entry_or_insert_with(key, Vec::new)
+                    .0
+                    .push(idx);
             }
 
-            for indices in partition_groups.into_groups() {
+            for indices in partition_groups.into_values() {
                 let mut sorted_indices = indices;
                 sorted_indices
                     .sort_by(|&a, &b| compare_window_order_rows(&order_values, order_by, a, b));
@@ -612,35 +546,16 @@ fn evaluate_window_function_outputs(
                             outputs[idx].push(val);
                         }
                     }
-                    WindowFunctionType::Lag => {
+                    WindowFunctionType::Lag | WindowFunctionType::Lead => {
+                        let is_lag = matches!(function, WindowFunctionType::Lag);
                         let first_row = rows[sorted_indices[0]];
-                        let offset = evaluate_non_negative_window_arg(
-                            "LAG", args, 1, 1, columns, first_row,
-                        )?;
-                        let default_val = if args.len() > 2 {
-                            evaluate_value_expression(&args[2], columns, first_row)?
-                        } else {
-                            Value::Null
-                        };
-                        for (i, &idx) in sorted_indices.iter().enumerate() {
-                            if i >= offset {
-                                let source_idx = sorted_indices[i - offset];
-                                let val = if !args.is_empty() {
-                                    evaluate_value_expression(&args[0], columns, rows[source_idx])
-                                        .unwrap_or(Value::Null)
-                                } else {
-                                    Value::Null
-                                };
-                                outputs[idx].push(val);
-                            } else {
-                                outputs[idx].push(default_val.clone());
-                            }
-                        }
-                    }
-                    WindowFunctionType::Lead => {
-                        let first_row = rows[sorted_indices[0]];
-                        let offset = evaluate_non_negative_window_arg(
-                            "LEAD", args, 1, 1, columns, first_row,
+                        let offset = evaluate_window_int_arg(
+                            if is_lag { "LAG" } else { "LEAD" },
+                            args,
+                            1,
+                            false,
+                            columns,
+                            first_row,
                         )?;
                         let default_val = if args.len() > 2 {
                             evaluate_value_expression(&args[2], columns, first_row)?
@@ -649,26 +564,26 @@ fn evaluate_window_function_outputs(
                         };
                         let len = sorted_indices.len();
                         for (i, &idx) in sorted_indices.iter().enumerate() {
-                            if i + offset < len {
-                                let source_idx = sorted_indices[i + offset];
-                                let val = if !args.is_empty() {
-                                    evaluate_value_expression(&args[0], columns, rows[source_idx])
-                                        .unwrap_or(Value::Null)
-                                } else {
-                                    Value::Null
-                                };
-                                outputs[idx].push(val);
+                            let source = if is_lag {
+                                i.checked_sub(offset)
                             } else {
-                                outputs[idx].push(default_val.clone());
-                            }
+                                (i + offset < len).then_some(i + offset)
+                            };
+                            let val = match source {
+                                Some(pos) => {
+                                    eval_window_arg0(args, columns, rows[sorted_indices[pos]])
+                                }
+                                None => default_val.clone(),
+                            };
+                            outputs[idx].push(val);
                         }
                     }
                     WindowFunctionType::Ntile => {
-                        let n = evaluate_positive_window_arg(
+                        let n = evaluate_window_int_arg(
                             "NTILE",
                             args,
                             0,
-                            1,
+                            true,
                             columns,
                             rows[sorted_indices[0]],
                         )?;
@@ -678,50 +593,27 @@ fn evaluate_window_function_outputs(
                             outputs[idx].push(Value::Integer(bucket as i64));
                         }
                     }
-                    WindowFunctionType::FirstValue => {
+                    WindowFunctionType::FirstValue | WindowFunctionType::LastValue => {
+                        let is_first = matches!(function, WindowFunctionType::FirstValue);
                         let has_order_by = !order_by.is_empty();
                         for (pos, &idx) in sorted_indices.iter().enumerate() {
-                            let (frame_start, _frame_end) = resolve_frame_bounds(
+                            let (frame_start, frame_end) = resolve_frame_bounds(
                                 frame,
                                 has_order_by,
                                 sorted_indices.len(),
                                 pos,
                             );
-                            let source_idx = sorted_indices[frame_start];
-                            let val = if !args.is_empty() {
-                                evaluate_value_expression(&args[0], columns, rows[source_idx])
-                                    .unwrap_or(Value::Null)
-                            } else {
-                                Value::Null
-                            };
-                            outputs[idx].push(val);
-                        }
-                    }
-                    WindowFunctionType::LastValue => {
-                        let has_order_by = !order_by.is_empty();
-                        for (pos, &idx) in sorted_indices.iter().enumerate() {
-                            let (_frame_start, frame_end) = resolve_frame_bounds(
-                                frame,
-                                has_order_by,
-                                sorted_indices.len(),
-                                pos,
-                            );
-                            let source_idx = sorted_indices[frame_end];
-                            let val = if !args.is_empty() {
-                                evaluate_value_expression(&args[0], columns, rows[source_idx])
-                                    .unwrap_or(Value::Null)
-                            } else {
-                                Value::Null
-                            };
-                            outputs[idx].push(val);
+                            let source_idx =
+                                sorted_indices[if is_first { frame_start } else { frame_end }];
+                            outputs[idx].push(eval_window_arg0(args, columns, rows[source_idx]));
                         }
                     }
                     WindowFunctionType::NthValue => {
-                        let n = evaluate_positive_window_arg(
+                        let n = evaluate_window_int_arg(
                             "NTH_VALUE",
                             args,
                             1,
-                            1,
+                            true,
                             columns,
                             rows[sorted_indices[0]],
                         )?;
@@ -734,18 +626,16 @@ fn evaluate_window_function_outputs(
                                 pos,
                             );
                             let frame_len = frame_end - frame_start + 1;
-                            if n <= frame_len {
-                                let source_idx = sorted_indices[frame_start + n - 1];
-                                let val = if !args.is_empty() {
-                                    evaluate_value_expression(&args[0], columns, rows[source_idx])
-                                        .unwrap_or(Value::Null)
-                                } else {
-                                    Value::Null
-                                };
-                                outputs[idx].push(val);
+                            let val = if n <= frame_len {
+                                eval_window_arg0(
+                                    args,
+                                    columns,
+                                    rows[sorted_indices[frame_start + n - 1]],
+                                )
                             } else {
-                                outputs[idx].push(Value::Null);
-                            }
+                                Value::Null
+                            };
+                            outputs[idx].push(val);
                         }
                     }
                     WindowFunctionType::PercentRank => {

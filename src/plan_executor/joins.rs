@@ -124,25 +124,8 @@ impl<'a> PlanExecutor<'a> {
         context: &mut LateralMatchContext<'_, '_>,
     ) -> Result<(), RustqlError> {
         for left_row in &left.rows {
-            let mut has_match = false;
-            for right_row in lookup.rows_for(left_row)? {
-                let combined_row = combine_rows(left_row, right_row);
-                let include = self.evaluate_expression(
-                    context.condition,
-                    context.combined_columns,
-                    &combined_row,
-                )?;
-                if include {
-                    context.joined_rows.push(combined_row);
-                    has_match = true;
-                }
-            }
-            if matches!(context.join_type, JoinType::Left | JoinType::Full) && !has_match {
-                context.joined_rows.push(combine_row_with_right_nulls(
-                    left_row,
-                    context.right_columns.len(),
-                ));
-            }
+            let right_rows = lookup.rows_for(left_row)?;
+            self.append_lateral_rows(left_row, right_rows, context)?;
         }
         Ok(())
     }
@@ -244,8 +227,17 @@ impl<'a> PlanExecutor<'a> {
             ));
         }
 
+        self.append_lateral_rows(left_row, &subquery_result.rows, context)
+    }
+
+    fn append_lateral_rows(
+        &self,
+        left_row: &[Value],
+        right_rows: &[Vec<Value>],
+        context: &mut LateralMatchContext<'_, '_>,
+    ) -> Result<(), RustqlError> {
         let mut has_match = false;
-        for right_row in &subquery_result.rows {
+        for right_row in right_rows {
             let combined_row = combine_rows(left_row, right_row);
             let include = self.evaluate_expression(
                 context.condition,

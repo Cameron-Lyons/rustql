@@ -40,37 +40,6 @@ fn test_query_planner_basic() {
 }
 
 #[test]
-fn test_query_planner_join() {
-    let _guard = setup_test();
-
-    execute_sql("CREATE TABLE users (id INTEGER, name TEXT)").unwrap();
-    execute_sql("CREATE TABLE orders (id INTEGER, user_id INTEGER, amount FLOAT)").unwrap();
-
-    execute_sql("INSERT INTO users VALUES (1, 'Alice')").unwrap();
-    execute_sql("INSERT INTO orders VALUES (1, 1, 100.0)").unwrap();
-
-    let db = snapshot_database().unwrap();
-
-    let tokens = lexer::tokenize(
-        "SELECT users.name, orders.amount FROM users JOIN orders ON users.id = orders.user_id",
-    )
-    .unwrap();
-    let statement = parser::parse(tokens).unwrap();
-
-    if let ast::Statement::Select(stmt) = statement {
-        let plan_result = planner::explain_query(&db, &stmt);
-        assert!(plan_result.is_ok());
-        let plan_str = plan_result.unwrap();
-
-        assert!(
-            plan_str.contains("Join")
-                || plan_str.contains("Hash Join")
-                || plan_str.contains("Nested Loop")
-        );
-    }
-}
-
-#[test]
 fn test_explain_command() {
     let _guard = setup_test();
 

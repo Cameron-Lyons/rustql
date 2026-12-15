@@ -52,21 +52,6 @@ pub(super) fn unqualified_column_name(name: &str) -> &str {
     name.split('.').next_back().unwrap_or(name)
 }
 
-impl ExecutionResult {
-    pub fn new(columns: Vec<String>, rows: Vec<Vec<Value>>) -> Self {
-        ExecutionResult { columns, rows }
-    }
-}
-
-impl Clone for ExecutionResult {
-    fn clone(&self) -> Self {
-        ExecutionResult {
-            columns: self.columns.clone(),
-            rows: self.rows.clone(),
-        }
-    }
-}
-
 pub(super) fn column_definitions_from_names(columns: &[String]) -> Vec<ColumnDefinition> {
     columns
         .iter()

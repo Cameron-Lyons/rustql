@@ -240,81 +240,17 @@ struct BoundSelectItems {
 }
 
 fn rewrite_order_by_aliases(expr: &Expression, aliases: &[(String, BoundExpr)]) -> Expression {
-    match expr {
-        Expression::Column(name) => aliases
+    if let Expression::Column(name) = expr {
+        return aliases
             .iter()
             .find(|(alias, _)| alias == name)
             .map(|(_, target)| target.expr.clone())
-            .unwrap_or_else(|| expr.clone()),
-        Expression::BinaryOp { left, op, right } => Expression::BinaryOp {
-            left: Box::new(rewrite_order_by_aliases(left, aliases)),
-            op: op.clone(),
-            right: Box::new(rewrite_order_by_aliases(right, aliases)),
-        },
-        Expression::UnaryOp { op, expr } => Expression::UnaryOp {
-            op: op.clone(),
-            expr: Box::new(rewrite_order_by_aliases(expr, aliases)),
-        },
-        Expression::In { left, values } => Expression::In {
-            left: Box::new(rewrite_order_by_aliases(left, aliases)),
-            values: values
-                .iter()
-                .map(|value| rewrite_order_by_aliases(value, aliases))
-                .collect(),
-        },
-        Expression::IsNull { expr, not } => Expression::IsNull {
-            expr: Box::new(rewrite_order_by_aliases(expr, aliases)),
-            not: *not,
-        },
-        Expression::Any { left, op, subquery } => Expression::Any {
-            left: Box::new(rewrite_order_by_aliases(left, aliases)),
-            op: op.clone(),
-            subquery: subquery.clone(),
-        },
-        Expression::All { left, op, subquery } => Expression::All {
-            left: Box::new(rewrite_order_by_aliases(left, aliases)),
-            op: op.clone(),
-            subquery: subquery.clone(),
-        },
-        Expression::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => Expression::Case {
-            operand: operand
-                .as_ref()
-                .map(|expr| Box::new(rewrite_order_by_aliases(expr, aliases))),
-            when_clauses: when_clauses
-                .iter()
-                .map(|(condition, result)| {
-                    (
-                        rewrite_order_by_aliases(condition, aliases),
-                        rewrite_order_by_aliases(result, aliases),
-                    )
-                })
-                .collect(),
-            else_clause: else_clause
-                .as_ref()
-                .map(|expr| Box::new(rewrite_order_by_aliases(expr, aliases))),
-        },
-        Expression::ScalarFunction { name, args } => Expression::ScalarFunction {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|arg| rewrite_order_by_aliases(arg, aliases))
-                .collect(),
-        },
-        Expression::Cast { expr, data_type } => Expression::Cast {
-            expr: Box::new(rewrite_order_by_aliases(expr, aliases)),
-            data_type: data_type.clone(),
-        },
-        Expression::IsDistinctFrom { left, right, not } => Expression::IsDistinctFrom {
-            left: Box::new(rewrite_order_by_aliases(left, aliases)),
-            right: Box::new(rewrite_order_by_aliases(right, aliases)),
-            not: *not,
-        },
-        _ => expr.clone(),
+            .unwrap_or_else(|| expr.clone());
     }
+    let Ok(rewritten) = expr.try_map_subexpressions(&mut |child| {
+        Ok::<_, std::convert::Infallible>(rewrite_order_by_aliases(child, aliases))
+    });
+    rewritten
 }
 
 pub struct Binder<'a> {

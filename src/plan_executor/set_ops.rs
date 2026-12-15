@@ -34,10 +34,7 @@ impl<'a> PlanExecutor<'a> {
                 combined
             }
             SetOperation::Intersect => {
-                let mut right_counts = SqlRowMultiset::with_capacity(right_row_count);
-                for row in right.rows {
-                    right_counts.add(row);
-                }
+                let right_counts = row_counts(right.rows);
                 let output_bound = left_row_count.min(right_row_count);
                 let mut seen = SqlRowMultiset::with_capacity(output_bound);
                 let mut combined = Vec::with_capacity(output_bound);
@@ -62,10 +59,7 @@ impl<'a> PlanExecutor<'a> {
                 combined
             }
             SetOperation::Except => {
-                let mut right_counts = SqlRowMultiset::with_capacity(right_row_count);
-                for row in right.rows {
-                    right_counts.add(row);
-                }
+                let right_counts = row_counts(right.rows);
                 let mut seen = SqlRowMultiset::with_capacity(left_row_count);
                 let mut combined = Vec::with_capacity(left_row_count);
                 for row in left.rows {

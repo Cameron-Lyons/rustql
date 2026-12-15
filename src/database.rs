@@ -578,6 +578,14 @@ impl<'a> ScopedDatabase<'a> {
         let temp_table =
             Table::with_rows_and_ids(columns, vec![Vec::new()], vec![RowId(1)], 2, Vec::new());
 
+        Self::with_table(base, temp_table_name, temp_table)
+    }
+
+    pub(crate) fn with_table(
+        base: &'a dyn DatabaseCatalog,
+        temp_table_name: String,
+        temp_table: Table,
+    ) -> Self {
         Self {
             base,
             temp_table_name,

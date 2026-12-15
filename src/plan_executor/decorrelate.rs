@@ -762,43 +762,12 @@ pub(super) fn prepare_lateral_top_rows(
 }
 
 fn expression_contains_aggregate_or_window(expr: &Expression) -> bool {
-    match expr {
-        Expression::Function(_) | Expression::WindowFunction { .. } => true,
-        Expression::BinaryOp { left, right, .. }
-        | Expression::IsDistinctFrom { left, right, .. } => {
-            expression_contains_aggregate_or_window(left)
-                || expression_contains_aggregate_or_window(right)
-        }
-        Expression::UnaryOp { expr, .. }
-        | Expression::IsNull { expr, .. }
-        | Expression::Cast { expr, .. } => expression_contains_aggregate_or_window(expr),
-        Expression::In { left, values } => {
-            expression_contains_aggregate_or_window(left)
-                || values.iter().any(expression_contains_aggregate_or_window)
-        }
-        Expression::Any { left, .. } | Expression::All { left, .. } => {
-            expression_contains_aggregate_or_window(left)
-        }
-        Expression::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expression_contains_aggregate_or_window)
-                || when_clauses.iter().any(|(condition, result)| {
-                    expression_contains_aggregate_or_window(condition)
-                        || expression_contains_aggregate_or_window(result)
-                })
-                || else_clause
-                    .as_deref()
-                    .is_some_and(expression_contains_aggregate_or_window)
-        }
-        Expression::ScalarFunction { args, .. } => {
-            args.iter().any(expression_contains_aggregate_or_window)
-        }
-        Expression::Subquery(_) | Expression::Exists(_) => true,
-        Expression::Column(_) | Expression::Value(_) | Expression::Default => false,
-    }
+    expr.try_visit(&mut |node| match node {
+        Expression::Function(_)
+        | Expression::WindowFunction { .. }
+        | Expression::Subquery(_)
+        | Expression::Exists(_) => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
 }

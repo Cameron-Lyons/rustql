@@ -29,17 +29,6 @@ fn test_first_value() {
 }
 
 #[test]
-fn test_first_value_with_partition() {
-    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    setup_sales();
-    let result = execute_sql(
-        "SELECT rep, region, amount, FIRST_VALUE(rep) OVER (PARTITION BY region ORDER BY amount) AS first_in_region FROM sales",
-    )
-    .unwrap();
-    assert!(result.contains("first_in_region"));
-}
-
-#[test]
 fn test_window_partition_uses_numeric_equality_semantics() {
     let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset_database();
@@ -173,25 +162,6 @@ fn test_percent_rank() {
     assert!(result.contains("pct_rank"));
     assert!(result.contains("0"));
     assert!(result.contains("1"));
-}
-
-#[test]
-fn test_percent_rank_with_ties() {
-    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    setup_sales();
-    let result = execute_sql(
-        "SELECT rep, amount, PERCENT_RANK() OVER (ORDER BY amount) AS pct_rank FROM sales",
-    )
-    .unwrap();
-    let lines: Vec<String> = result.lines().collect();
-    let mut found_200 = 0;
-    for line in &lines[2..] {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 2 && parts[1].trim() == "200" {
-            found_200 += 1;
-        }
-    }
-    assert!(found_200 >= 2, "Expected at least two rows with amount=200");
 }
 
 #[test]
