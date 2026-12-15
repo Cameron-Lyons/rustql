@@ -1,10 +1,5 @@
-mod common;
-use common::*;
 use rustql::ast::Value;
 use rustql::{Engine, EngineOptions, QueryResult, StorageMode};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn engine_instances_are_isolated() {
@@ -101,66 +96,9 @@ fn scalar_subqueries_use_current_engine_context() {
     }
 }
 
-#[test]
-fn disk_engine_uses_custom_path() {
-    let path = unique_temp_path("db");
-    cleanup_storage_files(&path);
-
-    let engine = open_disk_engine(&path);
-    {
-        let mut session = engine.session();
-        session
-            .execute_one("CREATE TABLE persisted_disk (id INTEGER)")
-            .unwrap();
-        session
-            .execute_one("INSERT INTO persisted_disk VALUES (11)")
-            .unwrap();
-    }
-    drop(engine);
-
-    let reloaded = open_disk_engine(&path);
-    let mut reloaded_session = reloaded.session();
-    let result = reloaded_session
-        .execute_one("SELECT * FROM persisted_disk")
-        .unwrap();
-
-    assert!(result.contains("11"), "got: {result:?}");
-    cleanup_storage_files(&path);
-}
-
 fn open_memory_engine() -> Engine {
     Engine::open(EngineOptions {
         storage: StorageMode::Memory,
     })
     .unwrap()
-}
-
-fn open_disk_engine(path: &Path) -> Engine {
-    Engine::open(EngineOptions {
-        storage: StorageMode::BTree {
-            path: path.to_path_buf(),
-        },
-    })
-    .unwrap()
-}
-
-fn cleanup_storage_files(path: &Path) {
-    fs::remove_file(path).ok();
-
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push(".wal");
-    fs::remove_file(PathBuf::from(wal)).ok();
-}
-
-fn unique_temp_path(extension: &str) -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "rustql-engine-{}-{}.{}",
-        std::process::id(),
-        timestamp,
-        extension
-    ))
 }

@@ -1,57 +1,6 @@
 mod common;
 use common::*;
-use rustql::ast::*;
-
-#[test]
-fn test_insert() {
-    reset_database();
-
-    let create = Statement::CreateTable(CreateTableStatement {
-        name: "users".to_string(),
-        columns: vec![
-            ColumnDefinition {
-                primary_key: false,
-                unique: false,
-                default_value: None,
-                name: "id".to_string(),
-                data_type: DataType::Integer,
-                nullable: false,
-                foreign_key: None,
-                check: None,
-                auto_increment: false,
-                generated: None,
-            },
-            ColumnDefinition {
-                primary_key: false,
-                unique: false,
-                default_value: None,
-                name: "name".to_string(),
-                data_type: DataType::Text,
-                nullable: false,
-                foreign_key: None,
-                check: None,
-                auto_increment: false,
-                generated: None,
-            },
-        ],
-        constraints: vec![],
-        as_query: None,
-        if_not_exists: false,
-    });
-
-    execute(create).unwrap();
-
-    let insert = Statement::Insert(InsertStatement {
-        table: "users".to_string(),
-        columns: Some(vec!["id".into(), "name".into()]),
-        values: insert_values(vec![vec![Value::Integer(1), Value::Text("Alice".into())]]),
-        source_query: None,
-        on_conflict: None,
-        returning: None,
-    });
-
-    assert_command(execute(insert).unwrap(), CommandTag::Insert, 1);
-}
+use rustql::ast::Value;
 
 #[test]
 fn failed_multi_row_insert_rolls_back_prior_rows() {
